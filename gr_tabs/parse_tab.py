@@ -9,6 +9,7 @@ from libs.fb2_processor import FB2Processor
 from libs.utils import data_path, get_data_list, now_dir
 from libs.ui_assets import get_parse_metrics_html
 from config import AppConfig, config
+import libs.pause_control as pause_control
 
 processor: FB2Processor = None
 logger = logging.getLogger(__name__)
@@ -155,6 +156,9 @@ def parse_fb2_wrapper(
         "gender": gender, "punctuation": punctuation, "translit": translit,
         "sound_effect": sound_effect, "ch_size": ch_size, "profanity": profanity, "single_vowel": single_vowel
     })
+
+    # A fresh analysis run must never start paused.
+    pause_control.reset()
     
     global processor
     
@@ -172,6 +176,12 @@ def parse_fb2_wrapper(
             ab_path=ab_path, replace=replace, sound_effect=sound_effect, punctuation=punctuation,
             translit=translit, ch_size=ch_size, remove_ru=remove_ru, is_english=is_english, translate=translate
         ):
+            # ⏸ Pause gate: analysis stops between paragraphs and resumes from
+            # the same section — XML files already written stay untouched.
+            if pause_control.is_paused():
+                yield gr.update(), get_parse_metrics_html(percent, "⏸ Paused"), \
+                    "⏸ Analysis paused — press ▶ Resume to continue", gr.update()
+                pause_control.wait_while_paused(lambda: bool(processor and processor.stop_parsing))
             # Paragraph updates must not rescan every project's XML directory.
             yield gr.update(), get_parse_metrics_html(percent, status_msg), status_msg, gr.update()
             if status_msg.startswith("❌"):
@@ -221,6 +231,8 @@ def parse_fb2_wrapper(
 def stop_parse():
     if processor: 
         processor.stop_parse()
+    # Stop must never be blocked by a pause gate.
+    pause_control.request_resume()
     return get_parse_metrics_html(100, "Interrupting..."), "🛑 Stopping..."
 
 
@@ -459,7 +471,7 @@ def restore_from_archive(sel_idx, archive_data, current_project: str):
 
 
 def parse_tab(ab_path, acc_state, tts_state, inner_tabs):
-    with gr.Tab("🔍 ANALYZE", id="analyze") as pr_tab:
+    with gr.Tab("📖 Analyze", id="analyze") as pr_tab:
         gr.Markdown("After changing the TTS model, you **must** re-process the fb2.")
         
         with gr.Row():

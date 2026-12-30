@@ -72,6 +72,7 @@ from pydub import AudioSegment
 
 from libs.fb2_processor import FB2Processor
 import libs.multilingual_router as router
+import libs.pause_control as pause_control
 from libs.tts import set_tts_device, synth
 from libs.utils import data_path, get_data_list
 from gr_tabs.tts_tab import (
@@ -135,6 +136,12 @@ def run_parse(project, parse_cfg, replace=False):
             if text.lstrip().startswith("❌"):
                 _set_status(stage="parse", project=project, message=text)
                 raise RuntimeError(text.lstrip("❌ ").strip())
+            # ⏸ Pause gate: the worker and the GUI share tmp/pause_state.json,
+            # so the Pause button in the browser freezes this detached process too.
+            if pause_control.is_paused():
+                _set_status(stage="parse", project=project, pct=pct,
+                            message="⏸ Paused (parsing) — press ▶ Resume in the GUI")
+                pause_control.wait_while_paused()
             ok = True
             _set_status(stage="parse", project=project, pct=pct, message=msg)
             if pct >= 100:
@@ -464,6 +471,9 @@ def main():
         pass
 
     _set_status(stage="init", message=f"🚀 Worker started: {len(projects)} project(s)")
+    # A new job starts unpaused, even if the previous run was left on pause.
+    pause_control.reset()
+    router.reset_skipped_fragments()
 
     # Install only in the standalone process, after tests/importers have access
     # to the unmodified Gradio module.
@@ -482,10 +492,26 @@ def main():
             except Exception as e:
                 logger.error("Model load error (continuing anyway): %s", e)
 
+        # Stress placement needs its own model — the GUI loads it when the
+        # accent dropdown changes, a headless worker has to do it itself.
+        acc_ver = tts_cfg.get("accent_ver")
+        if acc_ver and bool(tts_cfg.get("use_accents", True)):
+            _set_status(stage="init", message=f"⏳ Loading stress model {acc_ver}...")
+            try:
+                from libs.accent import accentizer
+                accentizer.load(int(acc_ver))
+                logger.info("Stress model %s loaded", acc_ver)
+            except Exception as e:
+                logger.error("Stress model load error (continuing without accents): %s", e)
+
         # 1) Parse
         repl = bool(tts_cfg.get("repl", True))
         parse_failures = []
         for project in projects:
+            if pause_control.is_paused():
+                _set_status(stage="parse", project=project,
+                            message="⏸ Paused (before parse) — press ▶ Resume in the GUI")
+                pause_control.wait_while_paused()
             if not run_parse(project, parse_cfg, replace=repl):
                 parse_failures.append(project)
 
@@ -499,6 +525,10 @@ def main():
             if project in parse_failures:
                 package_errors.append(f"{project}: parsing failed")
                 continue
+            if pause_control.is_paused():
+                _set_status(stage="package", project=project,
+                            message="⏸ Paused (before packaging) — press ▶ Resume in the GUI")
+                pause_control.wait_while_paused()
             try:
                 d = build_package(project, failures=tts_failures)
                 if d:

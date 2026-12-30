@@ -203,7 +203,7 @@ def extract_and_translate(text, src_langs_ui, tgt_langs_ui, min_length, include_
 def vocab_tab(ab_path_box=None, file_content_box=None):
     if ab_path_box is None: ab_path_box = gr.State("")
         
-    with gr.Tab("📚 Vocabulary Parser") as vocab_tab_elem:
+    with gr.Tab("📚 Vocabulary") as vocab_tab_elem:
         gr.Markdown("### 🧠 Multi-Extractor for vocabulary words")
         
         with gr.Row():

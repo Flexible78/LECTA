@@ -69,7 +69,7 @@ class WorkflowGuideTests(unittest.TestCase):
         self.assertEqual(html.count("role='button'"), 5)
         self.assertIn("class='lecta-step active'", html)   # current stage
         self.assertIn("class='lecta-step done'", html)     # stage 1 is behind us
-        for title in ("Add a book", "Analyze", "Pick a voice", "Generate", "Done"):
+        for title in ("Add", "Analyze", "Voice", "Generate", "Listen"):
             self.assertIn(f"<b>{title}</b>", html)
 
     def test_steps_target_real_tabs(self):

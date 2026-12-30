@@ -26,15 +26,17 @@ class RouterTests(unittest.TestCase):
     def test_local_synthesis_failure_is_not_replaced_by_silence(self):
         def broken(*args, **kwargs):
             return 24000, None
-        with self.assertRaisesRegex(RuntimeError, "returned no audio"):
-            router.process_multilingual_text(
-                "Это короткая русская строка для проверки.", broken,
-                use_edge_en=False, use_edge_he=False, use_edge_ru=False,
-                dict_mode=False,
-            )
+        with mock.patch.object(router, "EDGE_FALLBACK_FOR_SILENCE", False):
+            with self.assertRaisesRegex(RuntimeError, "No valid audio"):
+                router.process_multilingual_text(
+                    "Это короткая русская строка для проверки.", broken,
+                    use_edge_en=False, use_edge_he=False, use_edge_ru=False,
+                    dict_mode=False,
+                )
 
     def test_edge_synthesis_failure_is_not_replaced_by_silence(self):
-        with mock.patch.object(router, "get_edge_audio", side_effect=RuntimeError("network down")):
+        with mock.patch.object(router, "EDGE_LOCAL_FALLBACK", False), \
+                mock.patch.object(router, "get_edge_audio", side_effect=RuntimeError("network down")):
             with self.assertRaisesRegex(RuntimeError, "Cloud speech synthesis failed"):
                 router.process_multilingual_text(
                     "שלום", lambda *args, **kwargs: (24000, np.ones(1000, np.float32)),

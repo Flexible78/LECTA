@@ -18,6 +18,9 @@ from pathlib import Path
 
 import gradio as gr
 import libs.multilingual_router as router  # для доступа к флагам USE_EDGE_*
+import libs.pause_control as pause_control
+import libs.segment_cache as segment_cache
+from libs.powersave import suspend_now
 import numpy as np
 from config import AppConfig, config, TTS_WORKERS, TTS_COOLDOWN_SEC, TTS_GPU_TEMP_LIMIT_C, TTS_GPU_TEMP_RESUME_C
 from libs.accent import accentizer
@@ -403,8 +406,45 @@ def _apply_accents_gpu_safe(text: str) -> str:
         return text
 
 
+def _audio_peak_level(audio) -> float:
+    """Peak of an engine result on the 0..1 scale (int16 and float both fine)."""
+    return segment_cache.peak_of(audio)
+
+
+def _ensure_local_model():
+    """Load a local voice model on demand so cloud-failure fallback always works.
+
+    A cloud-only run (Edge flags on) used to start with ``synth.ver is None``.
+    When Edge refused a fragment, ``local_fallback_for_edge_fragment`` called
+    ``synth.synth_audio`` on an unloaded model, which returned None every time
+    — leaving dozens of gaps instead of rescuing the fragment (2026-12-25,
+    00_START_RU: 50 skipped fragments).  Loading F5-ESp once on the first
+    fallback makes the safety net real.
+    """
+    if synth.ver is not None:
+        return True
+    with _local_tts_lock:
+        if synth.ver is not None:
+            return True
+        try:
+            saved = AppConfig.load_user_settings()
+            ver = int(getattr(saved, "model_ver", 6) or 6)
+            if ver not in (3, 4, 5, 6, 7):
+                ver = 6
+            loaded, status = synth.load(ver)
+            if loaded is not None:
+                logger.warning("🔄 Lazily loaded local TTS model v%s for fallback: %s", loaded, status)
+                return True
+            logger.warning("⚠️ Lazy local model load failed: %s", status)
+        except Exception as e:
+            logger.warning("⚠️ Lazy local model load failed: %s", e)
+    return False
+
+
 def _safe_synth_static(text, speaker_id, speed, noise, use_accents, disable_norm=False):
     """Module-level safe_synth с кэшированием. Используется в потоках executor'а."""
+    if not _ensure_local_model():
+        return None, None
     txt = text if disable_norm else txt_parser.garbage(normalize_russian(text))
     if use_accents and not disable_norm and getattr(accentizer, "accentizer", None) is not None:
         txt = _apply_accents_gpu_safe(txt)
@@ -422,50 +462,95 @@ def _safe_synth_static(text, speaker_id, speed, noise, use_accents, disable_norm
         if cache_key in _local_segment_cache:
             _local_segment_cache.move_to_end(cache_key)
             return _local_segment_cache[cache_key]
+    # ═══ ДИСКОВЫЙ КЭШ ФРАГМЕНТОВ ═══
+    # Книга — это сотни фрагментов и часы счёта. Кэш на диске позволяет после
+    # падения/перезапуска продолжить с места сбоя, а не с первого фрагмента.
+    # Тишина в кэш не попадает (см. `segment_cache.save`).
+    disk_key = segment_cache.cache_key(synth.ver, txt, speaker_id, speed, noise)
+    restored = segment_cache.load(disk_key)
+    if restored is not None:
+        sr_r, aud_r = restored
+        with _local_cache_lock:
+            _local_segment_cache[cache_key] = (sr_r, aud_r)
+            if len(_local_segment_cache) > _LOCAL_CACHE_MAX:
+                _local_segment_cache.popitem(last=False)
+        return sr_r, aud_r
     # ПЕРФ: блокировка нужна только на GPU (конкуренция за CUDA-контекст).
     # На CPU убираем её — иначе 4 worker'а сериализуются и скорость падает в N раз.
     def _try_synth():
-        if _is_cpu:
-            return synth.synth_audio(txt, speaker_id=speaker_id, speed=speed, noise=noise)
-        with _local_tts_lock:
-            return synth.synth_audio(txt, speaker_id=speaker_id, speed=speed, noise=noise)
+        # ⏸ Pause gate: wait *before* taking the GPU, so a paused run really is idle
+        # (this is what "Pause + sleep the PC" waits for).
+        pause_control.checkpoint()
+        pause_control.begin_work()
+        try:
+            if _is_cpu:
+                return synth.synth_audio(txt, speaker_id=speaker_id, speed=speed, noise=noise)
+            with _local_tts_lock:
+                return synth.synth_audio(txt, speaker_id=speaker_id, speed=speed, noise=noise)
+        finally:
+            pause_control.end_work()
 
     # ── АНТИ-КРАШ: при сбое синтеза (OOM/температура) чистим кэш CUDA,
     # ждём 2 сек и пробуем ещё раз. Если не вышло — возвращаем None; router
     # преобразует это в явную ошибку и не экспортирует файл с тишиной.
+    # После долгой паузы (машина уходила в сон) CUDA-контекст мог умереть,
+    # поэтому даём третью попытку.
+    #
+    # ЦИФРОВАЯ ТИШИНА — тоже сбой, а не результат: F5-TTS стохастичен и на
+    # очень коротких фрагментах иногда декодирует нули/шёпот (замерено:
+    # 'экстремистская.' -> peak 0.005–0.013 против 0.37–0.48 у нормального
+    # текста). Такой результат НЕ кэшируется и перерисовывается, иначе он же
+    # отравил бы все следующие прогоны.
+    attempts = 3 if pause_control.long_pause_recent() else 2
     res = None
-    for attempt in range(2):
+    for attempt in range(attempts):
         try:
             res = _try_synth()
-            break
         except Exception as e:
-            logger.warning(f"⚠️ Synth error (attempt {attempt+1}/2): {e}")
-            if attempt == 0:
-                try:
-                    import torch
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
-                time.sleep(2)
+            res = None
+            logger.warning(f"⚠️ Synth error (attempt {attempt+1}/{attempts}): {e}")
+        else:
+            if res is not None:
+                peak = _audio_peak_level(_unpack_synth_audio(res)[1])
+                if peak >= 0.004:  # router.SILENCE_THRESHOLD
+                    break
+                logger.warning(
+                    "🔇 Synth returned silence for %r (peak %.5f, attempt %d/%d)",
+                    (text or "")[:50], peak, attempt + 1, attempts,
+                )
+                res = None
+        if attempt + 1 < attempts:
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            time.sleep(2 if attempt == 0 else 5)
     if res is None:
         return None, None
-    a, b = res
-    if isinstance(a, (int, float)):
-        sr, aud_raw = int(a), b
-    elif isinstance(b, (int, float)):
-        sr, aud_raw = int(b), a
-    else:
-        sr, aud_raw = 24000, a
+    sr, aud_raw = _unpack_synth_audio(res)
     with _local_cache_lock:
         _local_segment_cache[cache_key] = (sr, aud_raw)
         if len(_local_segment_cache) > _LOCAL_CACHE_MAX:
             _local_segment_cache.popitem(last=False)
+    # Persist for the next run: a crash must never cost more than one fragment.
+    segment_cache.save(disk_key, sr, aud_raw)
     return sr, aud_raw
 
 
-def _execute_text_chunk(text, speaker_id, speed, noise, use_accents,
-                        use_edge_en, use_edge_he, use_edge_ru, dict_mode):
+def _unpack_synth_audio(res):
+    """`(sample_rate, audio)` из ответа движка в любом историческом порядке."""
+    a, b = res
+    if isinstance(a, (int, float)):
+        return int(a), b
+    if isinstance(b, (int, float)):
+        return int(b), a
+    return 24000, a
+
+
+def _synthesize_text_chunk(text, speaker_id, speed, noise, use_accents,
+                           use_edge_en, use_edge_he, use_edge_ru, dict_mode):
     """Выполняет синтез одного текстового чанка через process_multilingual_text.
     Возвращает (sr, np_audio, elapsed_sec)."""
     t0 = time.time()
@@ -476,7 +561,9 @@ def _execute_text_chunk(text, speaker_id, speed, noise, use_accents,
     if _is_pure_russian(text):
         try:
             prepared = txt_parser.garbage(normalize_russian(text))
-            if use_accents and getattr(accentizer, "accentizer", None) is not None:
+            # Edge TTS strips "+" before sending the text, so stress marks cost
+            # GPU time (and hold the shared GPU lock) for nothing there.
+            if use_accents and not use_edge_ru and getattr(accentizer, "accentizer", None) is not None:
                 prepared = _apply_accents_gpu_safe(prepared)
         except Exception:
             logger.warning("Bulk preprocessing failed, using per-chunk path", exc_info=True)
@@ -500,6 +587,36 @@ def _execute_text_chunk(text, speaker_id, speed, noise, use_accents,
     )
     elapsed = time.time() - t0
     return sr, np_audio, elapsed
+
+
+def _execute_text_chunk(text, speaker_id, speed, noise, use_accents,
+                        use_edge_en, use_edge_he, use_edge_ru, dict_mode):
+    """Синтез одного чанка (пауза и учёт «тяжёлой работы» — внутри `_safe_synth_static`)."""
+    return _synthesize_text_chunk(
+        text, speaker_id, speed, noise, use_accents,
+        use_edge_en, use_edge_he, use_edge_ru, dict_mode,
+    )
+
+
+def _wait_future_pause_aware(future, should_stop):
+    """``future.result()``, honouring Pause and Stop while the chunk is in flight.
+
+    While paused the main loop simply waits here — the futures themselves park
+    in :func:`_safe_synth_static`, so no work is lost and nothing is restarted.
+    Returns ``None`` when Stop was pressed before the chunk finished.
+    """
+    while True:
+        if future.done():
+            # Already synthesized audio is always recovered (Stop keeps the prefix).
+            return future.result()
+        if should_stop():
+            return None
+        try:
+            return future.result(timeout=0.5)
+        except TimeoutError:
+            if future.done():  # the task itself raised TimeoutError
+                raise
+            pause_control.checkpoint(should_stop)
 
 
 # === ОСНОВНОЙ ГЕНЕРАТОР ОЗВУЧКИ ===
@@ -671,6 +788,13 @@ def tts(
         init_msg = ("⚠️ CPU mode — F5-TTS is 10–50× slower than GPU! "
                     "Switch Compute device to 'auto' for GPU. "
                     "(Use ECO button + thermal throttle to keep GPU cool.)")
+    try:
+        _cached_fragments = segment_cache.stats()["entries"]
+    except Exception:
+        _cached_fragments = 0
+    if _cached_fragments:
+        init_msg += (f" · ♻ {_cached_fragments} fragment(s) already cached — they will not be "
+                     "synthesized again")
 
     yield (
         cached_files_list,
@@ -694,6 +818,22 @@ def tts(
         ).set_frame_rate(24000).set_channels(1)
 
     for file in sorted(files, key=safe_sort):
+        if pause_control.is_paused():
+            yield (
+                cached_files_list,
+                f"⏸ Paused before {file}.xml — press ▶ Resume to continue from here",
+                get_metrics_html(
+                    min(99, int(current_line / total_lines * 100)),
+                    format_time_hms(time.monotonic() - global_start_time),
+                    "paused",
+                    "0",
+                ),
+                gr.update(),
+                _build_file_index(ab_path, cached_files_list),
+            )
+            if not pause_control.wait_while_paused(lambda: stop_text_to_sp):
+                break
+
         if is_single_file:
             final_name = ab_path
             # Имя проекта НЕ усекаем — MP3 должен называться ровно как проект
@@ -729,6 +869,7 @@ def tts(
             continue
 
         file_start_time = time.monotonic()
+        skipped_mark = len(router.LAST_SKIPPED_FRAGMENTS)
         xml_file = xml_path / f"{file}.xml"
         root = etree.parse(str(xml_file)).getroot()
         autor = root.get("autor")
@@ -828,6 +969,25 @@ def tts(
                 # НЕ сбрасываем stop_text_to_sp здесь! Батч-функция должна видеть, что была остановка.
                 was_interrupted = True
                 break  # Выходим из цикла строк, но идем дальше по коду для сохранения файла!
+
+            # ⏸ Pause gate: freeze between fragments, keep everything prepared so far.
+            if pause_control.is_paused():
+                yield (
+                    cached_files_list,
+                    f"⏸ Paused while preparing {file}.xml — line {current_line} of {total_lines}. "
+                    "Press ▶ Resume to continue from here",
+                    get_metrics_html(
+                        min(50, int(current_line / total_lines * 50)),
+                        format_time_hms(time.monotonic() - global_start_time),
+                        "paused",
+                        "0",
+                    ),
+                    gr.update(),
+                    _build_file_index(ab_path, cached_files_list),
+                )
+                if not pause_control.wait_while_paused(lambda: stop_text_to_sp):
+                    was_interrupted = True
+                    break
 
             current_line += 1
 
@@ -984,6 +1144,24 @@ def tts(
         
         try:
             for task_index, task in enumerate(pending_tasks, 1):
+                # ⏸ Pause gate: wait here instead of burning GPU time.
+                if pause_control.is_paused():
+                    yield (
+                        cached_files_list,
+                        f"⏸ Paused — {done_tasks} of {total_tasks} chunks done in "
+                        f"{short_final}. Press ▶ Resume to continue",
+                        get_metrics_html(
+                            min(99, 50 + int(min(1.0, done_chars / total_chars) * 49)),
+                            format_time_hms(time.monotonic() - global_start_time),
+                            "paused",
+                            f"{done_tasks} of {total_tasks}",
+                        ),
+                        gr.update(),
+                        _build_file_index(ab_path, cached_files_list),
+                    )
+                    if not pause_control.wait_while_paused(lambda: stop_text_to_sp):
+                        was_interrupted = True
+
                 if stop_text_to_sp:
                     was_interrupted = True
                     # Phase A already synthesized futures. Recover the ready,
@@ -993,7 +1171,11 @@ def tts(
                         break
                     
                 if task["type"] == "text":
-                    sr, np_audio, elapsed = task["future"].result()
+                    result = _wait_future_pause_aware(task["future"], lambda: stop_text_to_sp)
+                    if result is None:
+                        was_interrupted = True
+                        break
+                    sr, np_audio, elapsed = result
                     chunk_timings.append(elapsed)
                     chunk_times_deque.append(elapsed)
                     audio = _tts_to_audio(np_audio, sr)
@@ -1004,7 +1186,11 @@ def tts(
                     done_tasks += 1
                     done_chars += task.get("chars", 0)
                 elif task["type"] == "text_inline":
-                    sr, np_audio, elapsed = task["future"].result()
+                    result = _wait_future_pause_aware(task["future"], lambda: stop_text_to_sp)
+                    if result is None:
+                        was_interrupted = True
+                        break
+                    sr, np_audio, elapsed = result
                     chunk_timings.append(elapsed)
                     chunk_times_deque.append(elapsed)
                     audio = _tts_to_audio(np_audio, sr)
@@ -1276,15 +1462,63 @@ def tts(
                 _build_file_index(ab_path, cached_files_list),
             )
 
+        # An unvoiceable fragment never aborts the book, but it is never silent
+        # about it either: report what could not be voiced and where.
+        new_skips = router.LAST_SKIPPED_FRAGMENTS[skipped_mark:]
+        if new_skips and not was_interrupted:
+            report_name = ""
+            try:
+                report_path = work_dir / f"tts_skipped_{uuid.uuid4().hex[:8]}.json"
+                report_path.write_text(
+                    json.dumps(
+                        {"file": str(xml_file), "count": len(new_skips), "fragments": new_skips},
+                        ensure_ascii=False, indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                report_name = report_path.name
+            except Exception:
+                logger.exception("Could not write the skipped-fragments report")
+            detail = (
+                f"⚠️ {short_final}.mp3 saved, but {len(new_skips)} fragment(s) could not be "
+                "voiced by any engine and were left out"
+                + (f" — details: {report_name}" if report_name else "")
+            )
+            # MP3 was saved: a skipped fragment is a warning (already reported
+            # above and in tts_skipped_*.json), NOT a failed project.  Putting
+            # it into LAST_BATCH_FAILURES made batch summary say "DONE with N
+            # failure(s)" even when every MP3 was produced.
+            yield (
+                cached_files_list,
+                detail,
+                get_metrics_html(100, format_time_hms(elapsed_now), "00:00", "—"),
+                _safe_audio(last_final_mp3_path),
+                _build_file_index(ab_path, cached_files_list),
+            )
+
     # ФИНАЛ — only now can we show 100%
     _synthesis_completed = not failed_files
+    skipped_all = router.skipped_fragments()
+    cache_hits = segment_cache.stats()["hits"]
+    cache_note = (
+        f" · ♻ {cache_hits} fragment(s) restored from the chunk cache (no re-synthesis)"
+        if cache_hits else ""
+    )
     if failed_files:
         gr.Warning(f"Failed: {', '.join(failed_files[:5])}")
-        final_msg = f"⚠️ Finished with {len(failed_files)} failed file(s): " + ", ".join(failed_files[:5])
+        final_msg = (f"⚠️ Finished with {len(failed_files)} failed file(s): "
+                     + ", ".join(failed_files[:5]) + cache_note)
         final_pct = 99
+    elif skipped_all:
+        gr.Warning(f"{len(skipped_all)} fragment(s) were not voiced — see the report in the project folder")
+        final_msg = (
+            "⚠️ Done, but " + str(len(skipped_all)) + " fragment(s) could not be voiced by any "
+            "engine and are missing from the audio: " + " | ".join(skipped_all[:5]) + cache_note
+        )
+        final_pct = 100
     else:
         gr.Info("Done")
-        final_msg = "🎉 ALL FILES SUCCESSFULLY SYNTHESIZED!"
+        final_msg = "🎉 ALL FILES SUCCESSFULLY SYNTHESIZED!" + cache_note
         final_pct = 100
     yield (
         cached_files_list,
@@ -1443,11 +1677,14 @@ def create_selected_zip_archive(ab_path, selected_filenames, file_index):
         seen_names = {}
         with zipfile.ZipFile(zip_filename, "w", zipfile.ZIP_DEFLATED) as zipf:
             for fname in selected_filenames:
-                _, file_path = _resolve_path(fname, ab_path, file_index)
+                clean_name = _checkbox_name(fname, ab_path)
+                _, file_path = _resolve_path(clean_name, ab_path, file_index)
                 if not file_path.exists():
                     gr.Warning(f"File not found on disk: {fname} — skipped")
                     continue
-                arcname = fname
+                # Always use the real file name: a batch-table display name
+                # "project | file.mp3" must never become a zip entry name.
+                arcname = file_path.name
                 if arcname in seen_names:
                     seen_names[arcname] += 1
                     stem, ext = file_path.stem, file_path.suffix
@@ -1458,7 +1695,9 @@ def create_selected_zip_archive(ab_path, selected_filenames, file_index):
                 added += 1
 
         print(f"Added {added} files to archive out of {len(selected_filenames)} selected")
-        return gr.update(visible=True, value=zip_filename)
+        # "hidden" keeps the DownloadButton mounted in the DOM (visible=False
+        # removes it), so Gradio's frontend actually starts the file download.
+        return gr.update(visible="hidden", value=zip_filename)
     except Exception as e:
         if Path(zip_filename).exists():
             Path(zip_filename).unlink()
@@ -1546,12 +1785,24 @@ def delete_all_project_files(ab_name, confirm_state, df_output):
     )
 
 
+def _checkbox_name(display_name, ab_name=None):
+    """Map a table display name to the value stored in the file CheckboxGroup."""
+    name = str(display_name or "")
+    prefix = f"{ab_name} | " if ab_name else ""
+    if prefix and name.startswith(prefix):
+        return name[len(prefix):]
+    return name.split(" | ", 1)[-1] if " | " in name else name
+
+
+def _reset_delete_all_confirm():
+    """Reset the two-click confirmation for Delete ALL project files."""
+    return "idle"
+
+
 def select_all_files(ab_name, df_output=None):
-    """Выбрать все mp3-файлы проекта/таблицы."""
-    if df_output is not None:
-        return gr.update(value=[row[0] for row in df_output])
-    files = get_files_list(ab_name)
-    return gr.update(value=[row[0] for row in files])
+    """Выбрать все mp3-файлы проекта/таблицы (значениями из CheckboxGroup)."""
+    choices = get_file_checkbox_choices(ab_name, df_output)["choices"]
+    return gr.update(value=list(choices))
 
 
 def deselect_all_files():
@@ -1562,6 +1813,7 @@ def deselect_all_files():
 def delete_selected_files(selected_filenames, ab_name, confirm_state, file_index, df_output):
     """Удаляет выбранные файлы с диска и возвращает обновлённую таблицу.
     Двухкликовое подтверждение: первый клик — предупреждение, второй — удаление."""
+    selected_filenames = [_checkbox_name(f, ab_name) for f in (selected_filenames or [])]
     if not selected_filenames:
         gr.Warning("No files selected!")
         return df_output, gr.update(), "idle", gr.update(), file_index
@@ -1602,13 +1854,22 @@ def delete_selected_files(selected_filenames, ab_name, confirm_state, file_index
                 gr.Warning(f"Delete error {fname}: {e}")
                 errors += 1
 
-    # Удаляем записи из индекса
+    # Удаляем записи из индекса (ключ может быть как именем файла, так и
+    # отображаемым именем "project | file.mp3" из пакетного прогона)
     for fname in selected_filenames:
-        if file_index and fname in file_index:
+        if not file_index:
+            continue
+        if fname in file_index:
             del file_index[fname]
+        else:
+            for disp in [d for d in file_index if _checkbox_name(d, ab_name) == fname]:
+                del file_index[disp]
 
-    new_df = [row for row in (df_output or []) if row[0] not in selected_filenames]
-    new_choices = gr.update(choices=[row[0] for row in new_df])
+    new_df = [
+        row for row in (df_output or [])
+        if _checkbox_name(row[0], ab_name) not in selected_filenames
+    ]
+    new_choices = gr.update(choices=[row[0] for row in new_df], value=[])
 
     gr.Info(f"🗑 Deleted {deleted} files" + (f", errors: {errors}" if errors else ""))
     return (
@@ -1944,7 +2205,112 @@ def rename_selected_file(current_path, new_name, ab_path, file_index, df_output)
 def stop_tts():
     global stop_text_to_sp
     stop_text_to_sp = True
+    # Stop must never be blocked by a pause gate.
+    pause_control.request_resume()
     return "🛑 Stopping after current line (saving file)..."
+
+
+# ═══ PAUSE / RESUME (безопасно уснуть и продолжить с места паузы) ═══
+_SLEEP_THREAD: threading.Thread | None = None
+
+
+def pause_tts():
+    """Pause the current run (in-GUI or detached background worker)."""
+    pause_control.request_pause("button")
+    return (
+        "⏸ Pause requested — the fragment being synthesized right now is finished and "
+        "saved, then the run freezes. Nothing is lost: press ▶ Resume (also after the "
+        "PC slept) to continue from exactly this point."
+    )
+
+
+def resume_tts():
+    """Continue a paused run from the exact point where it stopped."""
+    was_paused = pause_control.is_paused()
+    pause_control.request_resume()
+    if was_paused:
+        return "▶ Resumed — continuing from the point where the run was paused."
+    return "▶ Resume: the run was not paused."
+
+
+def _bg_status_snapshot() -> dict:
+    """Last background-worker status (empty dict when there is no job)."""
+    try:
+        status_file = _bg_status_path()
+        if not status_file.exists():
+            return {}
+        return json.loads(status_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _worker_holds_gpu() -> bool:
+    """True while the detached worker is mid-job and has not reached a pause."""
+    st = _bg_status_snapshot()
+    if not st:
+        return False
+    if str(st.get("state", "")).lower() not in {"running", "starting"}:
+        return False
+    return not str(st.get("message") or "").startswith("⏸")
+
+
+def _sleep_after_pause() -> None:
+    """Wait for the pipeline to be really idle, then suspend the machine."""
+    try:
+        # 1) In-GUI pipeline: a checkpoint must have blocked and the GPU must be free.
+        pause_control.wait_until_quiescent(timeout=1800.0)
+        # 2) Detached worker: wait until it reports the paused state (it polls the
+        #    same pause_state.json), so we never suspend in the middle of a chunk.
+        deadline = time.monotonic() + 300.0
+        while _worker_holds_gpu() and time.monotonic() < deadline:
+            time.sleep(1.0)
+        # 3) Give the last fragment a moment to hit the disk.
+        time.sleep(1.5)
+        ok, msg = suspend_now()
+        logger.info("[PAUSE] sleep: %s", msg)
+    except Exception:
+        logger.exception("[PAUSE] sleep orchestration failed")
+
+
+def pause_and_sleep_tts():
+    """Pause, wait until nothing is running, then put the PC to sleep."""
+    global _SLEEP_THREAD
+    pause_control.request_pause("sleep")
+    if _SLEEP_THREAD is None or not _SLEEP_THREAD.is_alive():
+        _SLEEP_THREAD = threading.Thread(
+            target=_sleep_after_pause, name="lecta-pause-sleep", daemon=True
+        )
+        _SLEEP_THREAD.start()
+    return (
+        "⏸ Paused. The PC goes to sleep as soon as the current fragment is saved "
+        "(a few seconds). After waking up press ▶ Resume — the run continues from here."
+    )
+
+
+def begin_run_prep():
+    """Reset pause/stop state before a fresh single-project run."""
+    global stop_text_to_sp
+    stop_text_to_sp = False
+    pause_control.reset()
+    router.reset_skipped_fragments()
+    segment_cache.reset_stats()
+    return (
+        gr.update(value="⏳ Preparing files..."),
+        get_metrics_html(0, "00:00", "00:00", "0.0 lines/s"),
+    )
+
+
+def begin_batch_prep():
+    """Reset pause/stop state before a fresh batch run."""
+    global stop_text_to_sp
+    stop_text_to_sp = False
+    pause_control.reset()
+    router.reset_skipped_fragments()
+    segment_cache.reset_stats()
+    return (
+        gr.update(value="📦 Starting batch TTS..."),
+        get_batch_metrics_html("Preparing...", 0, 0, 0, 0, "00:00", "...", "0.0"),
+    )
 
 
 # ═══ ФОНОВЫЙ ВОРКЕР (переживает закрытие GUI/браузера) ═══
@@ -2120,7 +2486,9 @@ def read_bg_status():
     pkg = st.get("package_dir", "") or ""
     stage = st.get("stage", "") or ""
 
-    if state == "done":
+    if pause_control.is_paused() and state not in ("done", "error"):
+        color, label = "#e2a33c", "⏸ Background paused (press ▶ Resume)"
+    elif state == "done":
         color, label = "#10b981", "✅ Background done"
     elif state == "error":
         color, label = "#f43f5e", "❌ Background error"
@@ -2226,6 +2594,28 @@ def batch_tts_all_projects(
     last_final_mp3_path = ""
 
     for idx, project in enumerate(all_projects, 1):
+        # ⏸ Pause gate between projects: the finished MP3s are already on disk.
+        if pause_control.is_paused():
+            elapsed = time.monotonic() - global_start
+            yield (
+                all_files,
+                f"⏸ Paused before [{idx}/{total}] {project} — press ▶ Resume to continue",
+                get_batch_metrics_html(
+                    f"paused at project {idx} of {total}",
+                    int(processed_count / total * 100) if total else 0,
+                    idx,
+                    total,
+                    int(processed_count / total * 100) if total else 0,
+                    format_time_hms(elapsed),
+                    "paused",
+                    "0",
+                ),
+                _safe_audio(last_final_mp3_path),
+                batch_file_index,
+            )
+            if not pause_control.wait_while_paused(lambda: stop_text_to_sp):
+                break
+
         if stop_text_to_sp:
             stop_text_to_sp = False
             elapsed = time.monotonic() - global_start
@@ -2324,6 +2714,9 @@ def batch_tts_all_projects(
                     ch_size=parse_ch_size,
                 ):
                     if stop_text_to_sp:
+                        break
+                    # ⏸ Pause gate inside the FB2 → XML parse loop.
+                    if not pause_control.checkpoint(lambda: stop_text_to_sp):
                         break
 
                 # Авто-очистка XML после парсинга (как в parse_tab)
@@ -2558,6 +2951,11 @@ def batch_tts_all_projects(
     final_html = summary_table + "\n" + final_bars if summary_table else final_bars
 
     _synthesis_completed = not LAST_BATCH_FAILURES
+    cache_stats = segment_cache.stats()
+    cache_note = (
+        f" · ♻ {cache_stats['hits']} fragment(s) restored from the chunk cache"
+        if cache_stats["hits"] else ""
+    )
     # 📂 Автооткрытие папки с готовыми MP3 (по чекбоксу)
     if auto_open and all_projects:
         opened = open_folder_locally(data_path / all_projects[-1] / "mp3")
@@ -2568,10 +2966,11 @@ def batch_tts_all_projects(
         final_msg = (
             f"⚠️ DONE with {len(LAST_BATCH_FAILURES)} failure(s): "
             + ", ".join(x.split('::')[1] for x in LAST_BATCH_FAILURES[:5])
+            + cache_note
         )
     else:
         gr.Info("Done")
-        final_msg = f"🎉 DONE! Synthesized {processed_count} of {total} projects"
+        final_msg = f"🎉 DONE! Synthesized {processed_count} of {total} projects" + cache_note
     yield (
         all_files,
         final_msg,
@@ -2678,11 +3077,10 @@ def change_tts_model(mver):
 
 # === ОТРИСОВКА ВКЛАДКИ ===
 def tts_tab(ab_path, tts_state):
-    with gr.Tab(label="🎧 Create Audiobook", id="tts") as tts_tab_ui:
+    with gr.Tab(label="🎧 Generate", id="tts") as tts_tab_ui:
         with gr.Row():
-            # ── LEFT COLUMN: batch TTS block on top, then TTS controls ──
+            # ── LEFT COLUMN: voice, project selection, generation ──
             with gr.Column(scale=5, min_width=320):
-                # ── Main voice: the first control in this tab, full width ──
                 with gr.Row():
                     try:
                         fresh_config = AppConfig.load_user_settings()
@@ -2691,58 +3089,61 @@ def tts_tab(ab_path, tts_state):
                         saved_spk = ""
                     spk_sel = gr.Dropdown(
                         value=saved_spk,
-                        label="Select main voice",
+                        label="Main voice",
                         choices=[saved_spk] if saved_spk else [],
                         allow_custom_value=True,
                         interactive=True,
                         scale=6,
-                        info="Every voice of the loaded TTS model. An empty list means no "
-                             "model is loaded yet — press 🔄 Refresh voices",
+                        info="Empty list? Load a voice model in the left sidebar first",
                     )
                     refresh_voices_btn = gr.Button(
-                        "🔄 Refresh voices", size="sm", scale=1, min_width=130,
+                        "🔄 Refresh", size="sm", scale=1, min_width=100,
                         elem_id="refresh_voices_btn",
                     )
-                # ── Batch TTS block (pinned to top) ──
+                # ── Searchable project picker (empty = all projects) ──
                 with gr.Row():
-                    batch_project_sel = gr.CheckboxGroup(
+                    batch_project_sel = gr.Dropdown(
                         choices=sorted(get_data_list()),
-                        label="Select projects for batch TTS (empty = all)",
+                        label="Projects to generate (leave empty = all)",
+                        multiselect=True, filterable=True,
                         interactive=True, elem_id="batch_project_sel",
                     )
                 with gr.Row():
                     select_all_btn = gr.Button("Select all", size="sm", scale=1)
-                    deselect_all_btn = gr.Button("Deselect all", size="sm", scale=1)
+                    deselect_all_btn = gr.Button("Clear selection", size="sm", scale=1)
 
-                # ── Удаление проектов (выбранных / всех) ──
-                with gr.Row():
-                    del_projects_btn = gr.Button(
-                        "🗑 Delete selected", size="sm", variant="stop",
-                        scale=1, elem_id="del_projects_btn",
-                    )
-                    del_all_projects_btn = gr.Button(
-                        "💣 Delete ALL projects", size="sm", variant="stop",
-                        scale=1, elem_id="del_all_projects_btn",
-                    )
-                gr.Markdown(
-                    "<div style='font-size:12px;color:#94a3b8;margin-top:-6px;'>"
-                    "Deletes the ticked project folders (or all of them) after a second "
-                    "confirmation. Internal folders (<code>_archive</code>, "
-                    "<code>tts_cache</code>) are never touched."
-                    "</div>"
-                )
                 project_del_confirm = gr.State("idle")
                 project_del_all_confirm = gr.State("idle")
+                with gr.Accordion("🗑 Delete projects", open=False):
+                    with gr.Row():
+                        del_projects_btn = gr.Button(
+                            "Delete selected", size="sm", variant="stop",
+                            scale=1, elem_id="del_projects_btn",
+                        )
+                        del_all_projects_btn = gr.Button(
+                            "Delete ALL projects", size="sm", variant="stop",
+                            scale=1, elem_id="del_all_projects_btn",
+                        )
 
+                # ── Primary actions ──
                 with gr.Row():
-                    bg_run_btn = gr.Button(
-                        "⚡ Run in background (close GUI OK)",
-                        variant="secondary",
-                        size="sm",
-                        elem_id="bg_run_btn",
+                    use_accents = gr.Checkbox(
+                        label="✅ Russian stress marks (ударения)",
+                        value=True, scale=1,
+                        info="Places stresses so 'замо́к' and 'за́мок' are read correctly",
                     )
+                with gr.Row():
+                    tts_button = gr.Button("🎧 Generate current project", elem_id="tts_btn", variant="primary", size="sm")
+                    batch_tts_btn = gr.Button("🚀 Generate selected projects", variant="primary", size="sm", elem_id="batch_tts_btn")
+                with gr.Row():
+                    pause_btn = gr.Button("⏸ Pause", size="sm", elem_id="pause_btn", scale=1)
+                    resume_btn = gr.Button("▶ Resume", size="sm", elem_id="resume_btn", scale=1)
+                    stop_btn = gr.Button("⏹ Stop", variant="stop", size="sm", scale=1)
+                    sleep_btn = gr.Button("🌙 Pause + sleep", size="sm", elem_id="pause_sleep_btn", scale=1)
+                    bg_run_btn = gr.Button("⚡ Background", variant="secondary", size="sm", elem_id="bg_run_btn", scale=1)
+
                 bg_status_html = gr.HTML(
-                    value="<div style='color:#94a3b8;font-size:13px;'>Background: no job</div>"
+                    value="<div style='color:#97a9ca;font-size:12px;'>Background: no job</div>"
                 )
                 bg_timer = gr.Timer(2, active=True)
 
@@ -2751,62 +3152,51 @@ def tts_tab(ab_path, tts_state):
                 )
                 with gr.Group(elem_id="log_group"):
                     output_log = gr.Textbox(
-                        label="Live TTS log", lines=3, max_lines=3,
-                        interactive=False, value="Waiting to start...",
+                        label="Live log", lines=3, max_lines=3,
+                        interactive=False, value="Ready.",
                     )
 
-                with gr.Row():
-                    sp_rate = gr.Slider(
-                        0, 3, config.sp_rate, step=0.1,
-                        label="Set speed", interactive=True,
-                        info="1.0 = normal · 0.9 = calmer and slower · 1.1 = quicker. "
-                             "Changes the speaking rate, not the generation time",
+                # ── Rarely-changed settings tucked away ──
+                with gr.Accordion("⚙️ Advanced generation options", open=False):
+                    with gr.Row():
+                        sp_rate = gr.Slider(
+                            0, 3, config.sp_rate, step=0.1,
+                            label="Speed", interactive=True,
+                            info="1.0 = normal",
+                        )
+                        bitrate = gr.Slider(
+                            24, 256, config.bitrate, step=2,
+                            label="Bitrate (kbps)", interactive=True,
+                            info="96–128 is transparent for speech",
+                        )
+                        noise_lvl = gr.Slider(
+                            4, 32, config.noise_lvl, step=2,
+                            label="F5-TTS steps",
+                            info="8 = fast draft · 10–14 = normal · 20+ = max detail",
+                            interactive=True,
+                        )
+                    with gr.Row():
+                        back_sound_sel = gr.Dropdown(
+                            value=config.back_sound_sel,
+                            allow_custom_value=True,
+                            label="Table-of-contents music",
+                            choices=[""], interactive=True,
+                            info="Optional .wav from data/music",
+                        )
+                    with gr.Row():
+                        use_sound_effect = gr.Checkbox(label="Audio effects", value=False)
+                        repl = gr.Checkbox(label="Overwrite existing MP3", value=True)
+                    auto_open_cb = gr.Checkbox(label="📂 Open output folder when done", value=True)
+                    try:
+                        _sd_cfg = AppConfig.load_user_settings()
+                        _sound_done_default = bool(getattr(_sd_cfg, "sound_done", True))
+                    except Exception:
+                        _sound_done_default = True
+                    sound_done_cb = gr.Checkbox(label="🔊 Sound signal when done", value=_sound_done_default)
+                    # Live cost estimate: steps + stress marks -> time (measured on this GPU).
+                    steps_hint = gr.HTML(
+                        steps_hint_html(int(config.noise_lvl or 12), accents=bool(config.use_accents))
                     )
-                with gr.Row():
-                    back_sound_sel = gr.Dropdown(
-                        value=config.back_sound_sel,
-                        allow_custom_value=True,
-                        label="Select music for table of contents",
-                        choices=[""], interactive=True,
-                        info="Background music for the table of contents (the .wav files in "
-                             "<code>data/music</code>). This is not the voice list",
-                    )
-                    bitrate = gr.Slider(
-                        24, 256, config.bitrate, step=2,
-                        label="Set audio bitrate", interactive=True,
-                        info="kbps. 96–128 is transparent for speech, 192 is archival — "
-                             "higher only makes files bigger",
-                    )
-                    noise_lvl = gr.Slider(
-                        4, 32, config.noise_lvl, step=2,
-                        label="F5-TTS inference steps",
-                        info="Main quality/speed knob: 8 = draft, 10–14 = normal, "
-                             "20+ = maximum detail. Time grows linearly — see the hint below",
-                        interactive=True,
-                    )
-
-                with gr.Row():
-                    with gr.Column(scale=3):
-                        with gr.Row():
-                            use_sound_effect = gr.Checkbox(label="Audio effects", value=False)
-                            repl = gr.Checkbox(label="Overwrite existing MP3", value=True)
-                            use_accents = gr.Checkbox(label="Add stress marks (RU)", value=True)
-                        auto_open_cb = gr.Checkbox(label="📂 Auto-open folder when done (MP3 in Explorer)", value=True)
-                        try:
-                            _sd_cfg = AppConfig.load_user_settings()
-                            _sound_done_default = bool(getattr(_sd_cfg, "sound_done", True))
-                        except Exception:
-                            _sound_done_default = True
-                        sound_done_cb = gr.Checkbox(label="🔊 Sound signal when done", value=_sound_done_default)
-                    with gr.Column(scale=1, min_width=150):
-                        tts_button = gr.Button("TTS (Ctrl+Enter)", elem_id="tts_btn", variant="primary", size="sm")
-                        batch_tts_btn = gr.Button("Batch TTS (selected)", variant="primary", size="sm", elem_id="batch_tts_btn")
-                        stop_btn = gr.Button("Stop", variant="stop", size="sm")
-
-                # Live cost estimate: steps + stress marks -> time (measured on this GPU).
-                steps_hint = gr.HTML(
-                    steps_hint_html(int(config.noise_lvl or 12), accents=bool(config.use_accents))
-                )
 
                 def _update_steps_hint(steps, accents):
                     return steps_hint_html(int(steps or 12), accents=bool(accents))
@@ -2836,40 +3226,42 @@ def tts_tab(ab_path, tts_state):
 
                 # ── File action buttons ──
                 with gr.Row():
-                    del_btn = gr.Button("Delete file (Delete)", elem_id="del_file_btn", variant="stop")
-                    row_download_btn = gr.DownloadButton("Download file", value=None, variant="secondary", visible=True, size="sm")
-                    create_arh_btn = gr.Button("Create archive", size="sm")
+                    del_btn = gr.Button("🗑 Delete", elem_id="del_file_btn", variant="stop", size="sm")
+                    row_download_btn = gr.DownloadButton("⬇ Download", value=None, variant="secondary", visible=True, size="sm")
+                    create_arh_btn = gr.Button("📦 Archive all", size="sm")
 
                 with gr.Row(visible=False) as rename_panel:
                     new_name_input = gr.Textbox(label="New file name (without .mp3)", scale=3)
                     rename_btn = gr.Button("Rename", scale=1, variant="secondary", elem_id="rename_file_btn")
 
-                download_btn = gr.DownloadButton("Download archive", value=None, variant="primary", visible=False, size="sm")
+                # visible="hidden" keeps the DownloadButton in the DOM so updating
+                # its `value` programmatically really starts the browser download.
+                download_btn = gr.DownloadButton("Download archive", value=None, variant="primary", visible="hidden", size="sm")
 
                 # ── Bulk operations ──
                 file_checkboxes = gr.CheckboxGroup(
-                    choices=[], label="Select files for bulk operations",
+                    choices=[], label="Choose MP3 files",
                     interactive=True, elem_id="file_checkboxes",
                 )
                 with gr.Row():
                     sel_all_files_btn = gr.Button("Select all", size="sm", scale=1)
-                    desel_all_files_btn = gr.Button("Deselect all", size="sm", scale=1)
+                    desel_all_files_btn = gr.Button("Clear", size="sm", scale=1)
 
                 with gr.Row():
-                    dl_selected_btn = gr.Button("Download selected (zip)", size="sm", variant="primary")
-                    del_selected_btn = gr.Button("🗑 Delete selected files", size="sm", variant="stop", elem_id="del_selected_files_btn")
-                dl_selected_output = gr.DownloadButton(visible=False, size="sm")
+                    dl_selected_btn = gr.DownloadButton("⬇ Download selected (zip)", value=None, size="sm", variant="primary")
+                    del_selected_btn = gr.Button("🗑 Delete selected", size="sm", variant="stop", elem_id="del_selected_files_btn")
 
-                del_all_files_btn = gr.Button(
-                    "🗑 Delete ALL project files", variant="stop", size="sm",
-                    elem_id="del_all_files_btn",
-                )
+                with gr.Accordion("🗑 Danger zone", open=False):
+                    del_all_files_btn = gr.Button(
+                        "Delete ALL project files", variant="stop", size="sm",
+                        elem_id="del_all_files_btn",
+                    )
 
                 del_confirm_state = gr.State("idle")
                 del_all_confirm_state = gr.State("idle")
 
     download_btn.click(
-        fn=lambda: gr.DownloadButton(visible=False), outputs=download_btn
+        fn=lambda: gr.update(visible="hidden", value=None), outputs=download_btn
     )
     create_arh_btn.click(create_zip_archive, inputs=[ab_path, batch_file_index_state], outputs=download_btn)
 
@@ -2900,21 +3292,26 @@ def tts_tab(ab_path, tts_state):
     )
 
     # ── ФИКС B: скачать выбранные (zip) ──
+    # The button itself is a DownloadButton: returning gr.update(value=zip_path)
+    # from its own click handler triggers the browser download reliably.
     dl_selected_btn.click(
         fn=download_selected_files_zip,
         inputs=[ab_path, file_checkboxes, batch_file_index_state],
-        outputs=[dl_selected_output],
-    )
-    dl_selected_output.click(
-        fn=lambda: gr.DownloadButton(visible=False),
-        outputs=[dl_selected_output],
+        outputs=[dl_selected_btn],
     )
 
     # ── ФИКС B: удалить выбранные (с подтверждением) ──
-    # Сброс подтверждения при изменении выбора файлов
+    # Changing selection / project must clear BOTH pending confirmations,
+    # otherwise a stale "confirm" could wipe another project's files.
+    def _reset_file_delete_confirms():
+        return (
+            gr.update(value="🗑 Delete selected files"), "idle",
+            gr.update(value="🗑 Delete ALL project files"), "idle",
+        )
+
     file_checkboxes.change(
-        fn=lambda: (gr.update(value="🗑 Delete selected files"), "idle"),
-        outputs=[del_selected_btn, del_confirm_state],
+        fn=_reset_file_delete_confirms,
+        outputs=[del_selected_btn, del_confirm_state, del_all_files_btn, del_all_confirm_state],
     )
     del_selected_btn.click(
         fn=delete_selected_files,
@@ -2930,10 +3327,7 @@ def tts_tab(ab_path, tts_state):
     )
 
     tts_button.click(
-        fn=lambda: (
-            gr.update(value="⏳ Preparing files..."),
-            get_metrics_html(0, "00:00", "00:00", "0.0 lines/s"),
-        ),
+        fn=begin_run_prep,
         outputs=[output_log, metrics_panel],
     ).then(
         fn=tts,
@@ -3001,10 +3395,7 @@ def tts_tab(ab_path, tts_state):
     )
 
     batch_tts_btn.click(
-        fn=lambda: (
-            gr.update(value="📦 Starting batch TTS..."),
-            get_batch_metrics_html("Preparing...", 0, 0, 0, 0, "00:00", "...", "0.0"),
-        ),
+        fn=begin_batch_prep,
         outputs=[output_log, metrics_panel],
     ).then(
         fn=batch_tts_all_projects,
@@ -3031,6 +3422,9 @@ def tts_tab(ab_path, tts_state):
     )
 
     stop_btn.click(stop_tts, outputs=output_log, queue=False)
+    pause_btn.click(pause_tts, outputs=output_log, queue=False)
+    resume_btn.click(resume_tts, outputs=output_log, queue=False)
+    sleep_btn.click(pause_and_sleep_tts, outputs=output_log, queue=False)
 
     # ── Фоновый воркер: запуск + живой статус ──
     bg_run_btn.click(
@@ -3061,6 +3455,8 @@ def tts_tab(ab_path, tts_state):
         fn=lambda: gr.update(visible=False), outputs=[rename_panel]
     ).then(
         fn=get_file_checkbox_choices, inputs=[ab_path, df_output], outputs=[file_checkboxes]
+    ).then(
+        fn=_reset_delete_all_confirm, outputs=[del_all_confirm_state]
     )
 
     def _reset_table_on_tab(ab_name):
@@ -3070,11 +3466,16 @@ def tts_tab(ab_path, tts_state):
 
     tts_tab_ui.select(fn=_reset_table_on_tab, inputs=ab_path, outputs=[df_output, batch_file_index_state]).then(
         fn=get_file_checkbox_choices, inputs=[ab_path, df_output], outputs=[file_checkboxes]
+    ).then(
+        fn=_reset_delete_all_confirm, outputs=[del_all_confirm_state]
     )
     # При смене проекта сразу показываем ТОЛЬКО файлы выбранного проекта,
     # а не накопленные файлы из предыдущих (batch) проектов.
     ab_path.change(fn=_reset_table_on_tab, inputs=ab_path, outputs=[df_output, batch_file_index_state]).then(
         fn=get_file_checkbox_choices, inputs=[ab_path, df_output], outputs=[file_checkboxes]
+    ).then(
+        fn=_reset_file_delete_confirms,
+        outputs=[del_selected_btn, del_confirm_state, del_all_files_btn, del_all_confirm_state],
     )
     tts_state.change(change_tts_model, inputs=tts_state, outputs=spk_sel)
     # The list must also appear without waiting for a model reload: it is

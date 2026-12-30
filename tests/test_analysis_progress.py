@@ -16,6 +16,8 @@ from typing import Dict, List, Tuple, Optional
 import gradio as gr
 from lxml import etree
 
+import libs.pause_control as pause_control
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -131,6 +133,7 @@ class ProcessorProgressTests(unittest.TestCase):
                    get_parse_metrics_html=lambda p, s: (p, s),
                    FB2Processor=mock.Mock(), processor=None,
                    logger=logging.getLogger('analysis-fixture'),
+                   pause_control=pause_control,
                    _play_done_sound=mock.Mock())
         load_definitions(ROOT / 'gr_tabs/parse_tab.py', {'parse_fb2_wrapper'}, env)
         fake = env['FB2Processor'].return_value

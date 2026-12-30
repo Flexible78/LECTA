@@ -23,7 +23,7 @@ custom_css = """
   --lecta-accent-2: #b3751f;
   --lecta-accent-soft: rgba(217, 153, 47, 0.14);
   --lecta-on-accent: #06171b;
-  --lecta-info: #4cc9c1;
+  --lecta-info: #38d0d8;
   --lecta-ok: #3fb98d;
   --lecta-err: #e05a6f;
   --lecta-radius: 14px;
@@ -1003,6 +1003,264 @@ body .gradio-container .sidebar textarea[disabled] {
   -webkit-text-fill-color: var(--lecta-ok) !important;
   opacity: 1 !important;
 }
+
+/* ====================================================================
+   2026-12-29 · Modern UX layer (slate / indigo / cyan)
+   Loaded last: intentionally overrides the earlier petrol/amber skin.
+   Goal: calm surfaces, one clear accent, no shouting orange chips,
+   tighter visual hierarchy, less noise.
+   ==================================================================== */
+:root {
+  --lecta-bg: #0b1020 !important;
+  --lecta-bg-glow: #152446 !important;
+  --lecta-surface: #111a2e !important;
+  --lecta-surface-2: #16233b !important;
+  --lecta-surface-3: #1d2d4a !important;
+  --lecta-surface-4: #25395c !important;
+  --lecta-border: #283b5c !important;
+  --lecta-border-strong: #3b5787 !important;
+  --lecta-text: #eef3ff !important;
+  --lecta-text-dim: #97a9ca !important;
+  --lecta-accent: #4f8cff !important;
+  --lecta-accent-2: #3b73e0 !important;
+  --lecta-accent-soft: rgba(79, 140, 255, 0.14) !important;
+  --lecta-on-accent: #ffffff !important;
+  --lecta-info: #38d0d8 !important;
+  --lecta-ok: #34d399 !important;
+  --lecta-err: #f87171 !important;
+  --lecta-radius: 12px !important;
+  --lecta-radius-sm: 8px !important;
+  --lecta-shadow: 0 8px 24px rgba(3, 7, 18, 0.4) !important;
+  --lecta-shadow-soft: 0 2px 8px rgba(3, 7, 18, 0.28) !important;
+  --lecta-focus: 0 0 0 3px rgba(79, 140, 255, 0.32) !important;
+}
+
+html, body, gradio-app, .gradio-container {
+  background:
+    radial-gradient(1000px 480px at 8% -10%, rgba(79, 140, 255, 0.14) 0%, transparent 58%),
+    radial-gradient(800px 400px at 94% 0%, rgba(56, 208, 216, 0.08) 0%, transparent 55%),
+    linear-gradient(180deg, #0d1528 0%, var(--lecta-bg) 50%) !important;
+  color: var(--lecta-text) !important;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+}
+.gradio-container { padding: 10px 14px 24px 14px !important; }
+.gradio-container * { box-sizing: border-box !important; }
+
+/* Header: quiet brand bar, no link soup */
+#lecta-header {
+  border-bottom: 1px solid var(--lecta-border) !important;
+  padding: 4px 2px 8px 2px !important;
+  margin: 0 0 10px 0 !important;
+  text-align: left !important;
+}
+#lecta-header h1 { font-size: 18px !important; font-weight: 750 !important; letter-spacing: -0.02em !important; }
+#lecta-header p { font-size: 11.5px !important; color: var(--lecta-text-dim) !important; }
+#lecta-build { display: none !important; }
+
+/* Cards & panels: clean, flat, consistent */
+.block, .form, .gr-box, .panel, .block-card, .gr-group {
+  background: var(--lecta-surface) !important;
+  border: 1px solid var(--lecta-border) !important;
+  border-radius: var(--lecta-radius) !important;
+  box-shadow: none !important;
+}
+.block-card { padding: 12px 14px !important; }
+.gradio-container .gap { gap: 10px !important; }
+
+/* Inputs & labels */
+input[type=text], input[type=number], textarea, .gr-input, select {
+  background: #0c1426 !important;
+  border: 1px solid var(--lecta-border) !important;
+  border-radius: var(--lecta-radius-sm) !important;
+  color: var(--lecta-text) !important;
+}
+input[type=text]:focus, textarea:focus, select:focus {
+  border-color: var(--lecta-accent) !important;
+  box-shadow: var(--lecta-focus) !important;
+}
+label > span, .gr-form label, body .gradio-container label > span:first-child {
+  color: var(--lecta-text) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+}
+body .gradio-container span[data-testid="block-info"],
+body .gradio-container label > small,
+body .gradio-container .md,
+body .gradio-container .prose {
+  color: var(--lecta-text-dim) !important;
+  font-size: 11.5px !important;
+  line-height: 1.4 !important;
+}
+
+/* Buttons: one accent, clear hierarchy, no heavy gradients */
+body .gradio-container button {
+  border-radius: var(--lecta-radius-sm) !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease !important;
+}
+body .gradio-container button.primary,
+body .gradio-container button.lg.primary,
+#tts_btn, #tts_btn button, #batch_tts_btn, #batch_tts_btn button,
+#parse_btn, #parse_btn button, #fb2_gen_btn, #fb2_gen_btn button,
+#demo_tts_btn, #demo_tts_btn button, #save_xml_btn, #save_xml_btn button {
+  background: linear-gradient(180deg, var(--lecta-accent), var(--lecta-accent-2)) !important;
+  color: var(--lecta-on-accent) !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  box-shadow: 0 2px 10px rgba(79, 140, 255, 0.22) !important;
+}
+body .gradio-container button.secondary,
+body .gradio-container button.lg {
+  background: var(--lecta-surface-2) !important;
+  color: var(--lecta-text) !important;
+  border: 1px solid var(--lecta-border) !important;
+  box-shadow: none !important;
+}
+body .gradio-container button.secondary:hover,
+body .gradio-container button.lg:hover {
+  background: var(--lecta-surface-3) !important;
+  border-color: var(--lecta-border-strong) !important;
+}
+body .gradio-container button.stop,
+body .gradio-container button[variant="stop"],
+#stop_btn button {
+  background: rgba(248, 113, 113, 0.12) !important;
+  color: #fda4af !important;
+  border: 1px solid rgba(248, 113, 113, 0.35) !important;
+  box-shadow: none !important;
+}
+body .gradio-container button.stop:hover,
+#stop_btn button:hover { background: rgba(248, 113, 113, 0.22) !important; }
+#tts_btn button, #batch_tts_btn button, #parse_btn button, #fb2_gen_btn button { min-height: 40px !important; font-size: 14px !important; }
+
+/* Selected chips: subtle blue tint, readable white label (no orange blocks) */
+.gradio-container label.selected,
+.gradio-container .wrap label.selected,
+.gradio-container input[type="radio"]:checked + label,
+.gradio-container input[type="checkbox"]:checked + label {
+  background: var(--lecta-accent-soft) !important;
+  border: 1px solid var(--lecta-accent) !important;
+  color: var(--lecta-text) !important;
+  -webkit-text-fill-color: var(--lecta-text) !important;
+  box-shadow: none !important;
+  font-weight: 600 !important;
+}
+.gradio-container label.selected *,
+.gradio-container .wrap label.selected *,
+.gradio-container input[type="radio"]:checked + label *,
+.gradio-container input[type="checkbox"]:checked + label * {
+  color: var(--lecta-text) !important;
+  -webkit-text-fill-color: var(--lecta-text) !important;
+}
+.gradio-container label:not(.selected) {
+  background: var(--lecta-surface-2) !important;
+  border: 1px solid var(--lecta-border) !important;
+  color: var(--lecta-text-dim) !important;
+}
+.gradio-container label:not(.selected) * { color: var(--lecta-text-dim) !important; -webkit-text-fill-color: var(--lecta-text-dim) !important; }
+
+/* Tabs: clean segmented control */
+body .gradio-container .tabs .tab-wrapper {
+  background: var(--lecta-surface) !important;
+  border: 1px solid var(--lecta-border) !important;
+  border-radius: var(--lecta-radius) !important;
+  padding: 4px !important;
+  gap: 3px !important;
+}
+body .gradio-container .tabs [role="tab"] {
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  border-radius: var(--lecta-radius-sm) !important;
+}
+body .gradio-container .tabs [role="tab"] button {
+  padding: 7px 13px !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  color: var(--lecta-text-dim) !important;
+}
+body .gradio-container .tabs [role="tab"].selected,
+body .gradio-container .tabs [role="tab"].selected button {
+  background: var(--lecta-surface-3) !important;
+  border: 1px solid var(--lecta-border-strong) !important;
+  color: var(--lecta-text) !important;
+  box-shadow: none !important;
+}
+body .gradio-container .tabs [role="tab"].selected button { border: none !important; }
+
+/* Sidebar: tidy, calm */
+.gradio-container .sidebar { padding: 10px !important; gap: 6px !important; }
+.gradio-container .sidebar .block,
+.gradio-container .sidebar .form { padding: 2px !important; }
+.gr-accordion, details {
+  border: 1px solid var(--lecta-border) !important;
+  border-radius: var(--lecta-radius-sm) !important;
+  background: var(--lecta-surface-2) !important;
+}
+.gr-accordion > .label-wrap, details > summary {
+  color: var(--lecta-text) !important;
+  font-size: 12.5px !important;
+}
+
+/* Workflow stepper: compact, step-focused */
+.lecta-steps { gap: 5px !important; margin: 0 0 8px 0 !important; }
+.lecta-step {
+  padding: 7px 9px !important;
+  border-radius: var(--lecta-radius-sm) !important;
+  background: var(--lecta-surface) !important;
+  border: 1px solid var(--lecta-border) !important;
+}
+.lecta-step.active {
+  border-color: var(--lecta-accent) !important;
+  background: var(--lecta-accent-soft) !important;
+  box-shadow: none !important;
+}
+.lecta-step-num {
+  background: var(--lecta-surface-3) !important;
+  border: 1px solid var(--lecta-border-strong) !important;
+  color: var(--lecta-text-dim) !important;
+}
+.lecta-step.active .lecta-step-num {
+  background: var(--lecta-accent) !important;
+  border-color: var(--lecta-accent) !important;
+  color: #fff !important;
+}
+.lecta-step-body { font-size: 11px !important; }
+.lecta-step-body b { font-size: 12px !important; }
+
+/* Help button: subtle, always discoverable */
+#lecta-help-btn {
+  background: var(--lecta-surface-3) !important;
+  border: 1px solid var(--lecta-border-strong) !important;
+  color: var(--lecta-info) !important;
+  box-shadow: var(--lecta-shadow-soft) !important;
+  width: 32px !important; height: 32px !important;
+}
+
+/* Hide long disk paths in the upload queue; keep File / Size / Status */
+#file_queue_table table th:nth-child(4),
+#file_queue_table table td:nth-child(4) { display: none !important; }
+
+/* Searchable multiselect dropdown (project picker) */
+#batch_project_sel .wrap, #batch_project_sel .wrap-inner { background: var(--lecta-surface-2) !important; }
+#batch_project_sel ul.options, #batch_project_sel .options {
+  background: var(--lecta-surface-2) !important;
+  border: 1px solid var(--lecta-border-strong) !important;
+  max-height: 260px !important;
+}
+
+/* Compact tables and logs */
+.gr-dataframe thead th { background: var(--lecta-surface-3) !important; color: var(--lecta-text-dim) !important; }
+.gr-dataframe tbody tr:hover { background: var(--lecta-accent-soft) !important; }
+textarea[readonly] { background: #0c1426 !important; color: var(--lecta-text-dim) !important; }
+
+/* Accent the emphasis markers */
+.lecta-tip { color: var(--lecta-info) !important; border-color: var(--lecta-border-strong) !important; }
+.lecta-hint { border-style: solid !important; background: rgba(56, 208, 216, 0.05) !important; }
+
+@media (max-width: 1100px) {
+  .lecta-step-body { display: none !important; }
+  .lecta-step { flex: 0 0 auto !important; min-width: 0 !important; }
+}
 """
 
 # Dictionary of known Gradio Russian strings → English.
@@ -1484,10 +1742,10 @@ def get_upload_progress_html(pct, current, total, label):
     """Upload progress bar (app.py)"""
     return f"""<div style="background:#1e293b;padding:12px;border-radius:8px;border:1px solid #334155;margin-top:8px;">
         <div style="display:flex;justify-content:space-between;margin-bottom:4px;color:#f8fafc;font-size:14px;">
-            <span>🔄 Auto-parsing: {label}</span><span style="color:#e2a33c;">{pct}%</span>
+            <span>🔄 Auto-parsing: {label}</span><span style="color:#7aa9ff;">{pct}%</span>
         </div>
         <div style="width:100%;background:#0f172a;border-radius:8px;overflow:hidden;height:16px;box-shadow:inset 0 2px 4px rgba(0,0,0,0.5);">
-            <div class="lecta-pb-fill" style="--pb-pct:{pct}%;height:100%;background:linear-gradient(90deg,#c8862a,#e2a33c);transition:width 0.3s ease;"></div>
+            <div class="lecta-pb-fill" style="--pb-pct:{pct}%;height:100%;background:linear-gradient(90deg,#3b73e0,#7aa9ff);transition:width 0.3s ease;"></div>
         </div>
         <div style="color:#8fb0b3;font-size:12px;margin-top:4px;">Project {current} of {total}</div>
     </div>"""
@@ -1497,13 +1755,13 @@ def get_metrics_html(percent, elapsed, remaining, speed):
     return f"""
     <div style="background: var(--lecta-surface-2); padding: 15px; border-radius: 8px; border: 1px solid var(--lecta-border); margin-bottom: 10px;">
         <div style="display: flex; justify-content: space-between; margin-bottom: 5px; font-weight: bold; font-size: 18px; color: var(--lecta-text);">
-            <span>TTS progress</span><span style="color: #e2a33c;">{percent}%</span>
+            <span>TTS progress</span><span style="color: #7aa9ff;">{percent}%</span>
         </div>
         <div style="width: 100%; background-color: #061a1e; border-radius: 10px; overflow: hidden; height: 28px; box-shadow: inset 0 2px 4px rgba(0,0,0,0.5);">
-            <div class="lecta-pb-fill" style="--pb-pct:{percent}%;height:100%;background:linear-gradient(90deg,#c8862a,#e2a33c);transition:width 0.3s ease;"></div>
+            <div class="lecta-pb-fill" style="--pb-pct:{percent}%;height:100%;background:linear-gradient(90deg,#3b73e0,#7aa9ff);transition:width 0.3s ease;"></div>
         </div>
         <div style="display: flex; justify-content: space-between; margin-top: 10px; color: #94a3b8; font-family: monospace; font-size: 15px;">
-            <span>⏱ Elapsed: <span style="color:#4cc9c1">{elapsed}</span></span>
+            <span>⏱ Elapsed: <span style="color:#38d0d8">{elapsed}</span></span>
             <span>⏳ Remaining: <span style="color:#e05a6f">{remaining}</span></span>
             <span>⚡ Speed: <span style="color:#3fb98d">{speed}</span></span>
         </div>
@@ -1520,19 +1778,19 @@ def get_batch_metrics_html(project_name, project_pct, project_idx, total_project
             <span style="color: #7fd6cf;">{batch_pct}%</span>
         </div>
         <div style="width: 100%; background-color: #061a1e; border-radius: 8px; overflow: hidden; height: 12px; box-shadow: inset 0 2px 4px rgba(0,0,0,0.5); margin-bottom: 14px;">
-            <div class="lecta-pb-fill" style="--pb-pct:{batch_pct}%;height:100%;background:linear-gradient(90deg,#1b6d73,#4cc9c1);transition:width 0.3s ease;"></div>
+            <div class="lecta-pb-fill" style="--pb-pct:{batch_pct}%;height:100%;background:linear-gradient(90deg,#1b6d73,#38d0d8);transition:width 0.3s ease;"></div>
         </div>
         
         <div style="display: flex; justify-content: space-between; margin-bottom: 3px; font-weight: bold; font-size: 14px; color: var(--lecta-text);">
             <span>📁 {project_name}</span>
-            <span style="color: #e2a33c;">{project_pct}%</span>
+            <span style="color: #7aa9ff;">{project_pct}%</span>
         </div>
         <div style="width: 100%; background-color: #061a1e; border-radius: 8px; overflow: hidden; height: 18px; box-shadow: inset 0 2px 4px rgba(0,0,0,0.5); margin-bottom: 10px;">
-            <div class="lecta-pb-fill" style="--pb-pct:{project_pct}%;height:100%;background:linear-gradient(90deg,#c8862a,#e2a33c);transition:width 0.3s ease;"></div>
+            <div class="lecta-pb-fill" style="--pb-pct:{project_pct}%;height:100%;background:linear-gradient(90deg,#3b73e0,#7aa9ff);transition:width 0.3s ease;"></div>
         </div>
         
         <div style="display: flex; justify-content: space-between; margin-top: 8px; color: #94a3b8; font-family: monospace; font-size: 13px;">
-            <span>⏱ Elapsed: <span style="color:#4cc9c1">{elapsed}</span></span>
+            <span>⏱ Elapsed: <span style="color:#38d0d8">{elapsed}</span></span>
             <span>⏳ Remaining: <span style="color:#e05a6f">{remaining}</span></span>
             <span>⚡ Speed: <span style="color:#3fb98d">{speed}</span></span>
         </div>
@@ -1554,8 +1812,8 @@ def get_batch_summary_html(stats):
         <tr>
             <td style="padding:6px 12px; border-bottom:1px solid var(--lecta-border);">{i}</td>
             <td style="padding:6px 12px; border-bottom:1px solid var(--lecta-border); font-weight:bold; color:var(--lecta-text);">{name}</td>
-            <td style="padding:6px 12px; border-bottom:1px solid var(--lecta-border); color:#4cc9c1;">{format_audio_time(dur)}</td>
-            <td style="padding:6px 12px; border-bottom:1px solid var(--lecta-border); color:#e2a33c;">{format_audio_time(proc)}</td>
+            <td style="padding:6px 12px; border-bottom:1px solid var(--lecta-border); color:#38d0d8;">{format_audio_time(dur)}</td>
+            <td style="padding:6px 12px; border-bottom:1px solid var(--lecta-border); color:#7aa9ff;">{format_audio_time(proc)}</td>
             <td style="padding:6px 12px; border-bottom:1px solid var(--lecta-border); color:#3fb98d;">{size:.1f} MB</td>
         </tr>"""
     
@@ -1578,8 +1836,8 @@ def get_batch_summary_html(stats):
                 {rows_html}
                 <tr style="font-weight:bold; border-top:2px solid var(--lecta-border-strong);">
                     <td style="padding:8px 12px;" colspan="2">📦 TOTAL ({len(stats)} projects)</td>
-                    <td style="padding:8px 12px; color:#4cc9c1;">{format_audio_time(total_dur)}</td>
-                    <td style="padding:8px 12px; color:#e2a33c;">{format_audio_time(total_proc)}</td>
+                    <td style="padding:8px 12px; color:#38d0d8;">{format_audio_time(total_dur)}</td>
+                    <td style="padding:8px 12px; color:#7aa9ff;">{format_audio_time(total_proc)}</td>
                     <td style="padding:8px 12px; color:#3fb98d;">{total_size:.1f} MB</td>
                 </tr>
             </tbody>
@@ -1592,10 +1850,10 @@ def get_parse_metrics_html(percent, action="Waiting..."):
     return f"""
     <div style="background: var(--lecta-surface-2); padding: 15px; border-radius: 8px; border: 1px solid var(--lecta-border); margin-bottom: 10px;">
         <div style="display: flex; justify-content: space-between; margin-bottom: 5px; font-weight: bold; font-size: 16px; color: var(--lecta-text);">
-            <span>Status: {action}</span><span style="color: #e2a33c;">{percent}%</span>
+            <span>Status: {action}</span><span style="color: #7aa9ff;">{percent}%</span>
         </div>
         <div style="width: 100%; background-color: #061a1e; border-radius: 10px; overflow: hidden; height: 20px; box-shadow: inset 0 2px 4px rgba(0,0,0,0.5);">
-            <div class="lecta-pb-fill" style="--pb-pct:{percent}%;height:100%;background:linear-gradient(90deg,#c8862a,#e2a33c);transition:width 0.3s ease;"></div>
+            <div class="lecta-pb-fill" style="--pb-pct:{percent}%;height:100%;background:linear-gradient(90deg,#3b73e0,#7aa9ff);transition:width 0.3s ease;"></div>
         </div>
     </div>
     """
@@ -1605,13 +1863,13 @@ def get_vocab_metrics_html(percent, elapsed, remaining, speed, action="Waiting..
     return f"""
     <div style="background: var(--lecta-surface-2); padding: 15px; border-radius: 8px; border: 1px solid var(--lecta-border); margin-bottom: 10px;">
         <div style="display: flex; justify-content: space-between; margin-bottom: 5px; font-weight: bold; font-size: 16px; color: var(--lecta-text);">
-            <span>Status: {action}</span><span style="color: #e2a33c;">{percent}%</span>
+            <span>Status: {action}</span><span style="color: #7aa9ff;">{percent}%</span>
         </div>
         <div style="width: 100%; background-color: #061a1e; border-radius: 10px; overflow: hidden; height: 20px; box-shadow: inset 0 2px 4px rgba(0,0,0,0.5);">
-            <div class="lecta-pb-fill" style="--pb-pct:{percent}%;height:100%;background:linear-gradient(90deg,#c8862a,#e2a33c);transition:width 0.3s ease;"></div>
+            <div class="lecta-pb-fill" style="--pb-pct:{percent}%;height:100%;background:linear-gradient(90deg,#3b73e0,#7aa9ff);transition:width 0.3s ease;"></div>
         </div>
         <div style="display: flex; justify-content: space-between; margin-top: 10px; color: #94a3b8; font-family: monospace; font-size: 14px;">
-            <span>⏱ Elapsed: <span style="color:#4cc9c1">{elapsed}</span></span>
+            <span>⏱ Elapsed: <span style="color:#38d0d8">{elapsed}</span></span>
             <span>⏳ Remaining: <span style="color:#e05a6f">{remaining}</span></span>
             <span>⚡ Speed: <span style="color:#3fb98d">{speed}</span></span>
         </div>
@@ -1653,17 +1911,17 @@ def help_overlay_html() -> str:
 
     <h3>1. Quick start (5 steps)</h3>
     <ol>
-      <li><b>📁 Project Manager → Upload file(s)</b> — drag a book into the queue and press
-          <code>⬇️ Upload file(s)</code>. The book is parsed automatically and appears in
-          <b>Select project</b>. A whole article can be fetched by URL.</li>
-      <li><b>🔍 Analyze</b> — splits the book into chapters and writes the XML the voice engine
-          reads. Rerun it after editing the text.</li>
-      <li><b>🎧 TTS tab</b> — choose the voice in <b>Select main voice</b>, then set the
-          <b>speed</b>, <b>bitrate</b> and <b>F5-TTS inference steps</b>.</li>
-      <li>Press <b>TTS (Ctrl+Enter)</b> for one project or <b>Batch TTS</b> for several.
-          <b>Stop</b> keeps the audio that is already finished.</li>
-      <li>The MP3 appears in the table on the right with a player; the folder opens automatically
-          (toggle <b>📂 Auto-open folder</b>).</li>
+      <li><b>📁 Library → Add to library</b> — drop a book (PDF, DOCX, EPUB, FB2, ZIP) or paste a URL.
+          It is parsed automatically and appears in <b>Select project</b>.</li>
+      <li><b>📖 Analyze</b> — splits the book into chapters for the voice engine. Rerun after editing.</li>
+      <li><b>Left sidebar</b> — pick a voice model (ESpeech-TTS = best quality, Silero = fastest),
+          and optionally enable cloud voices under <b>Language routing</b>.</li>
+      <li><b>🎧 Generate</b> — pick a voice, select projects (or leave empty = all), then press
+          <b>Generate current project</b> or <b>Generate selected projects</b>. Fine-tuning lives in
+          <b>Advanced generation options</b>.</li>
+      <li>The finished MP3 appears on the right with a player. Tick files and use
+          <b>Download selected</b> / <b>Delete selected</b>; <b>Delete ALL project files</b> is under
+          <b>Danger zone</b>.</li>
     </ol>
     <div class="lecta-help-note">Long jobs: tick <b>⚡ Background mode</b> before uploading — the work
     continues in a separate process even if you close this tab.</div>
@@ -1762,6 +2020,12 @@ def help_overlay_html() -> str:
       <li><b>GPU 85 °C+</b> — press ♻ ECO, close other GPU apps, or switch to
           <b>Silero v5_6</b>.</li>
     </ul>
+    <p class="lecta-help-sub" style="margin-top:18px;">
+      KATAV writes, LECTA reads ·
+      <a href="https://github.com/Flexible78/KATAV" target="_blank" rel="noopener">KATAV on GitHub</a> ·
+      <a href="https://github.com/Flexible78/LECTA" target="_blank" rel="noopener">LECTA on GitHub</a> ·
+      Built on <a href="https://gitverse.ru/diger/fb2tts" target="_blank" rel="noopener">fb2tts</a> by diger
+    </p>
     </div>
   </div>
 </div>
@@ -1771,11 +2035,11 @@ def help_overlay_html() -> str:
 def workflow_steps_html(active: int = 1) -> str:
     """Clickable 5-step strip: it follows the pipeline and navigates on click."""
     steps = [
-        ("Add a book", "Upload it or paste a URL — the book is parsed automatically", "upload"),
-        ("Analyze", "Split into chapters and build the XML for the voice", "analyze"),
-        ("Pick a voice", "Sidebar: model, language flags, pauses", "voice"),
-        ("Generate", "TTS (one project) or Batch TTS (many)", "tts"),
-        ("Done", "MP3 + player; the package opens in Explorer", "files"),
+        ("Add", "Upload files or paste a URL", "upload"),
+        ("Analyze", "Chapters and text for the voice", "analyze"),
+        ("Voice", "Model, languages and pauses", "voice"),
+        ("Generate", "Create audiobook MP3", "tts"),
+        ("Listen", "Player and downloaded files", "files"),
     ]
     cells = []
     for i, (title, hint, target) in enumerate(steps, 1):

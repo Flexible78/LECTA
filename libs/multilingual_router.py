@@ -4,6 +4,9 @@ Design rules (2026-11 audio repair)
 -----------------------------------
 * A failed cloud/local synthesis is an **error**, never a silent placeholder.
   The caller aborts the file instead of writing a 2.5-second "pause" into it.
+  A single stubborn fragment is retried, then voiced by the cloud engine, and
+  only as a last resort skipped **with a report** — losing a whole multi-hour
+  book over one word is never acceptable.
 * Every segment is edge-trimmed at a very low threshold (-48 dBFS) so quiet
   Hebrew/Russian/English consonants survive.
 * Segments are joined with explicit, policy-driven gaps.  Speech is never
@@ -19,6 +22,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -33,6 +37,16 @@ from config import TTS_WORKERS
 EDGE_MAX_WORKERS = max(1, int(os.getenv("LECTA_EDGE_WORKERS", "3")))
 #: Edge retry attempts per segment before the split-in-half recovery.
 EDGE_RETRIES = max(1, int(os.getenv("LECTA_EDGE_RETRIES", "4")))
+#: Minimum pause between two Edge request *starts* in this process.  The
+#: service answers an empty turn when it sheds load, and a retry storm from
+#: parallel workers only extends the shedding window.  Measured on ru-RU:
+#: 0.15 s -> ~25% "No audio was received", 1.0 s -> 0%.
+EDGE_START_INTERVAL = max(0.0, float(os.getenv("LECTA_EDGE_START_INTERVAL", "0.35")))
+#: When the service sheds load, every worker waits out this cooldown together.
+EDGE_COOLDOWN_MAX = max(0.5, float(os.getenv("LECTA_EDGE_COOLDOWN_MAX", "12")))
+#: If a fragment still fails after all Edge retries, speak it with the local
+#: model instead of aborting the whole file (GPU is idle while Edge is used).
+EDGE_LOCAL_FALLBACK = os.getenv("LECTA_EDGE_LOCAL_FALLBACK", "1") not in ("0", "false", "False")
 
 _TTS_CACHE_DIR = Path(__file__).resolve().parent.parent / 'data' / 'tts_cache'
 _TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -75,6 +89,35 @@ EDGE_TRIM_MS = 30
 MICRO_FADE_MS = 8
 #: Absolute trim threshold.  -48 dBFS keeps quiet consonants.
 SILENCE_THRESHOLD = 0.004
+
+#: A trailing chunk shorter than this is folded into its predecessor.  F5-TTS
+#: needs context: a 15-character tail such as 'экстремистская.' decodes to
+#: near-silence (measured peak 0.005–0.013 versus 0.37–0.48 for normal
+#: fragments), and one such fragment used to abort a 705-chunk book.
+MIN_SAFE_CHUNK_CHARS = int(os.getenv("LECTA_MIN_SAFE_CHUNK", "24"))
+#: Extra draws when a local fragment comes back silent.  F5 is a stochastic
+#: sampler — measured: 'для ,' was voiced on the second draw.
+LOCAL_SILENCE_RETRIES = max(0, int(os.getenv("LECTA_SILENT_RETRIES", "2")))
+#: This many unvoiceable fragments in a row means the engine itself is broken
+#: (typically a CUDA context lost after the PC slept, or a driver reset).
+MAX_CONSECUTIVE_SILENT = max(1, int(os.getenv("LECTA_MAX_SILENT_STREAK", "3")))
+#: Speak a stubborn fragment with Edge TTS instead of dropping the word.
+EDGE_FALLBACK_FOR_SILENCE = os.getenv("LECTA_SILENT_EDGE_FALLBACK", "1").lower() not in (
+    "0", "false", "no", "off",
+)
+
+#: Fragments that could not be voiced at all during the current run.  Filled by
+#: :func:`process_multilingual_text`, read by the TTS tab for an honest report.
+LAST_SKIPPED_FRAGMENTS: list[str] = []
+
+
+def skipped_fragments() -> list[str]:
+    """Fragments skipped since the last :func:`reset_skipped_fragments`."""
+    return list(LAST_SKIPPED_FRAGMENTS)
+
+
+def reset_skipped_fragments() -> None:
+    LAST_SKIPPED_FRAGMENTS.clear()
 
 #: Named profiles.  Compact is the default and deliberately avoids the old
 #: "learning pauses" that turned normal narration into long dead air.
@@ -384,6 +427,35 @@ def split_by_words(long_text, max_chars):
     return word_chunks
 
 
+def merge_short_tail(chunks, max_chars, min_chars=None):
+    """Fold chunks that are too short to be voiced back into a neighbour.
+
+    F5-TTS needs context.  ``smart_split`` produced ['…запрещена как',
+    'экстремистская.'] with ``max_chars=110``, and the 15-character tail alone
+    came back as near-silence, aborting the whole book.  Any chunk shorter than
+    ``min_chars`` is appended to the previous one (F5 handles ~160 characters
+    fine) or prepended to the next one when it is first.
+    """
+    if min_chars is None:
+        min_chars = MIN_SAFE_CHUNK_CHARS
+    if not chunks or min_chars <= 0:
+        return chunks
+    merged: list[str] = []
+    for chunk in chunks:
+        if not merged:
+            merged.append(chunk)
+            continue
+        if len(chunk) < min_chars and len(merged[-1]) + 1 + len(chunk) <= max(48, max_chars * 2):
+            merged[-1] = f"{merged[-1]} {chunk}".strip()
+        else:
+            merged.append(chunk)
+    # A tiny *first* chunk cannot be merged backwards — give it to its successor.
+    if len(merged) >= 2 and len(merged[0]) < min_chars:
+        merged[1] = f"{merged[0]} {merged[1]}".strip()
+        merged.pop(0)
+    return merged
+
+
 def smart_split(text, max_chars):
     sentences = re.split(r'(?<=[.!?\n])\s+', text)
     chunks = []
@@ -425,7 +497,7 @@ def smart_split(text, max_chars):
                 current_chunk = s + " "
     if current_chunk:
         chunks.append(current_chunk.strip())
-    return chunks
+    return merge_short_tail(chunks, max_chars)
 
 
 def auto_split_mixed_languages(text):
@@ -509,16 +581,28 @@ _edge_executor = None
 
 
 def _run_async_safely(coroutine_func, timeout=120):
-    global _edge_executor
+    """Run an async Edge-TTS coroutine with a HARD timeout in every branch.
+
+    Bug fixed 2026-11-24: the "no running loop" branch called ``asyncio.run``
+    without any timeout, so a stalled Edge websocket (network hiccup, server
+    throttling) hung the whole synthesis worker forever — the process stayed
+    alive with an idle GPU and nothing ever logged (that is exactly the
+    "stopped at 94%" incident).  The timeout is now enforced *inside* the
+    event loop via ``asyncio.wait_for`` in both branches.
+    """
+
+    async def _with_timeout():
+        return await asyncio.wait_for(coroutine_func(), timeout=timeout)
+
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(coroutine_func())
+        return asyncio.run(_with_timeout())
     if _edge_executor is None:
         _edge_executor = concurrent.futures.ThreadPoolExecutor(max_workers=TTS_WORKERS)
         logger.debug(f"[EDGE TTS] Executor created (max_workers={TTS_WORKERS})")
-    future = _edge_executor.submit(asyncio.run, coroutine_func())
-    return future.result(timeout=timeout)
+    future = _edge_executor.submit(asyncio.run, _with_timeout())
+    return future.result(timeout=timeout + 10)
 
 
 def _clean_edge_text(text: str) -> str:
@@ -528,17 +612,65 @@ def _clean_edge_text(text: str) -> str:
     return text.replace('"', '').replace("'", '').strip()
 
 
-def get_edge_audio(text, voice="he-IL-AvriNeural", target_sr=24000,
-                   max_retries=EDGE_RETRIES, _depth=0):
-    """Synthesize one Edge segment or raise ``RuntimeError``.
+# ════════════════════════════════════════════════════════════════════
+#  Edge throttle gate
+#
+#  Microsoft's read-aloud endpoint answers "No audio was received" (an empty
+#  turn.end) when it decides the client is too greedy.  That is not a broken
+#  text: the very same line succeeds again a few seconds later (measured).
+#  What makes it painful is that 4 workers keep retrying in parallel, so the
+#  shedding window never closes and each retry costs a full websocket round
+#  trip.  The gate below makes all workers share one cooldown, and paces the
+#  request starts so a burst never leaves the pool at once.
+# ════════════════════════════════════════════════════════════════════
 
-    Persistent failures split the text in half and retry each half, which
-    recovers from transient per-request limits without ever inserting silence.
-    """
-    clean_text = _clean_edge_text(text)
-    if not clean_text:
-        raise RuntimeError("Empty text for Edge TTS")
+_EDGE_GATE_LOCK = threading.Lock()
+_edge_cooldown_until = 0.0   # monotonic deadline shared by every worker
+_edge_next_start = 0.0       # monotonic time when the next request may start
 
+
+def _edge_reserve_slot() -> None:
+    """Block until this worker is allowed to open one Edge request."""
+    global _edge_next_start
+    with _EDGE_GATE_LOCK:
+        now = time.monotonic()
+        start_at = max(now, _edge_next_start, _edge_cooldown_until)
+        _edge_next_start = start_at + EDGE_START_INTERVAL
+        wait = start_at - now
+    if wait > 0:
+        time.sleep(min(wait, EDGE_COOLDOWN_MAX + 5))
+
+
+def _edge_cool_down(seconds: float) -> None:
+    """Push the shared cooldown deadline forward (thread-safe)."""
+    global _edge_cooldown_until, _edge_next_start
+    deadline = time.monotonic() + max(0.0, seconds)
+    with _EDGE_GATE_LOCK:
+        if deadline > _edge_cooldown_until:
+            _edge_cooldown_until = deadline
+        if deadline > _edge_next_start:
+            _edge_next_start = deadline
+
+
+def _is_edge_throttle(error: BaseException) -> bool:
+    """An empty turn / silent socket means "slow down", not "bad text"."""
+    name = type(error).__name__
+    if name in ("NoAudioReceived", "WebSocketError", "UnexpectedResponse", "UnknownResponse"):
+        return True
+    text = str(error).lower()
+    return "no audio was received" in text or "empty response" in text
+
+
+def _edge_voice_chain(voice: str) -> tuple[str, ...]:
+    """Return the ordered list of voices to try for ``voice``'s language."""
+    for chain in _EDGE_VOICE_FALLBACKS.values():
+        if voice in chain:
+            return (voice,) + tuple(v for v in chain if v != voice)
+    return (voice,)
+
+
+def _get_edge_audio_single_voice(clean_text, voice, target_sr, max_retries, _depth=0):
+    """Synthesize one Edge segment with one voice; split-retry persistent failures."""
     ck = _cache_key(voice, target_sr, clean_text)
     ck_str = _cache_key_str(voice, target_sr, clean_text)
 
@@ -553,8 +685,18 @@ def get_edge_audio(text, voice="he-IL-AvriNeural", target_sr=24000,
             logger.info(f"[CACHE HIT] disk: {clean_text[:30]}...")
             return disk_audio.copy()
 
+    if (voice, clean_text) in _EDGE_BAD_VOICE_TEXTS:
+        raise RuntimeError(
+            f"Voice {voice} already refused {clean_text[:40]!r} in this run — try another voice"
+        )
+
     last_error = None
+    attempts_made = 0
     for attempt in range(max(1, int(max_retries))):
+        attempts_made = attempt + 1
+        # Global pacing / cooldown: never start a request while the service is
+        # shedding load, and never let the pool open connections simultaneously.
+        _edge_reserve_slot()
         try:
             logger.info(
                 f"[CLOUD] Voice: {voice} | Text: {clean_text[:50]}..."
@@ -601,7 +743,16 @@ def get_edge_audio(text, voice="he-IL-AvriNeural", target_sr=24000,
         except Exception as e:
             last_error = e
             logger.warning(f"Edge TTS error ({voice}, attempt {attempt + 1}): {e}")
-            if attempt < max_retries - 1:
+            if _is_edge_throttle(e):
+                # Empty turn = load shedding or a voice-specific rejection.
+                # Two consecutive empty turns from the same voice almost never
+                # recover on attempt 3/4 (measured on ru-RU-DmitryNeural), so
+                # hand over to the next voice right away instead of burning 2
+                # more cooldowns.  Genuine transient hiccups still get one retry.
+                _edge_cool_down(min(EDGE_COOLDOWN_MAX, 1.5 + attempt * 1.5) + random.uniform(0, 0.5))
+                if attempt >= 2:
+                    break
+            elif attempt < max_retries - 1:
                 # Exponential-ish backoff with jitter avoids retry stampedes.
                 time.sleep(0.8 + attempt * 1.2 + random.uniform(0, 0.4))
 
@@ -613,14 +764,54 @@ def get_edge_audio(text, voice="he-IL-AvriNeural", target_sr=24000,
         right = " ".join(words[mid:])
         logger.warning("[EDGE] Splitting failed segment and retrying halves")
         try:
-            a = get_edge_audio(left, voice, target_sr, max_retries=2, _depth=_depth + 1)
-            b = get_edge_audio(right, voice, target_sr, max_retries=2, _depth=_depth + 1)
+            a = _get_edge_audio_single_voice(left, voice, target_sr, 2, _depth=_depth + 1)
+            b = _get_edge_audio_single_voice(right, voice, target_sr, 2, _depth=_depth + 1)
             return _join(a, b, target_sr, gap_ms=PAUSE_INTRA_MS)
         except Exception as split_error:
             last_error = f"{last_error} / split retry: {split_error}"
 
+    if _is_edge_throttle(last_error) or "already refused" in str(last_error):
+        if len(_EDGE_BAD_VOICE_TEXTS) >= _EDGE_BAD_VOICE_TEXTS_MAX:
+            _EDGE_BAD_VOICE_TEXTS.clear()
+        _EDGE_BAD_VOICE_TEXTS.add((voice, clean_text))
     raise RuntimeError(
-        f"Edge TTS failed for voice {voice} after {max_retries} attempts: {last_error}"
+        f"Edge TTS failed for voice {voice} after {attempts_made} attempts: {last_error}"
+    )
+
+
+def get_edge_audio(text, voice="he-IL-AvriNeural", target_sr=24000,
+                   max_retries=EDGE_RETRIES, _depth=0, fallback_voices=None):
+    """Synthesize one Edge segment or raise ``RuntimeError``.
+
+    Persistent failures split the text in half and retry each half, which
+    recovers from transient per-request limits without ever inserting silence.
+    When one voice rejects the phrase (throttling or Microsoft-side content
+    quirks), the next voice of the same language is tried before giving up.
+    """
+    clean_text = _clean_edge_text(text)
+    if not clean_text:
+        raise RuntimeError("Empty text for Edge TTS")
+
+    voices = tuple(fallback_voices) if fallback_voices else _edge_voice_chain(voice)
+    errors: list[str] = []
+    for idx, current_voice in enumerate(voices):
+        attempts = max(1, int(max_retries)) if idx == 0 else max(2, min(3, int(max_retries)))
+        try:
+            return _get_edge_audio_single_voice(
+                clean_text, current_voice, target_sr, attempts, _depth=_depth,
+            )
+        except Exception as e:
+            errors.append(f"{current_voice}: {e}")
+            next_voice = voices[idx + 1] if idx + 1 < len(voices) else None
+            if next_voice:
+                logger.warning(
+                    "[EDGE VOICE FALLBACK] %r failed for %r — switching to %s",
+                    current_voice, clean_text[:50], next_voice,
+                )
+
+    raise RuntimeError(
+        f"Edge TTS failed after {len(voices)} voice(s) for {voice!r}: "
+        + " | ".join(errors)
     )
 
 
@@ -712,6 +903,117 @@ def _learning_gap(unit: _Unit, previous_lang: str | None) -> int:
     return 0
 
 
+_EDGE_VOICE_FOR_LANG = {
+    'ru': 'ru-RU-DmitryNeural',
+    'en': 'en-US-ChristopherNeural',
+    'he': 'he-IL-AvriNeural',
+}
+#: Microsoft's read-aloud endpoint can reject *specific* phrases with
+#: "No audio was received" for one voice while another voice of the same
+#: language reads them fine (measured 2026-12-25: ru-RU-DmitryNeural
+#: deterministically fails on 'Подчинённых не было.' / 'пятисот три ,',
+#: ru-RU-SvetlanaNeural succeeds on both).  Retrying the same voice 4 times
+#: never recovers from that — we must fall back to the next voice.
+_EDGE_VOICE_FALLBACKS = {
+    'ru': ('ru-RU-DmitryNeural', 'ru-RU-SvetlanaNeural'),
+    'en': ('en-US-ChristopherNeural', 'en-US-AndrewNeural', 'en-US-AvaNeural'),
+    'he': ('he-IL-AvriNeural', 'he-IL-HilaNeural'),
+}
+#: (voice, text) pairs that already answered "No audio was received" in this
+#: process.  Prevents repeating 4 futile websocket calls for the same phrase.
+_EDGE_BAD_VOICE_TEXTS: set[tuple[str, str]] = set()
+_EDGE_BAD_VOICE_TEXTS_MAX = 2000
+
+
+def _free_gpu_memory() -> None:
+    """Release cached CUDA blocks after a failed draw (best effort)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def voice_fragment(safe_synth_func, chunk, is_english, lang_tag, target_sr):
+    """Synthesize one fragment, redrawing when the engine returns silence.
+
+    F5-TTS is a stochastic sampler: on very short fragments it sometimes
+    decodes to digital silence (measured: 'экстремистская.' -> peak 0.005–0.013
+    against 0.37–0.48 for normal text).  A second draw often speaks the word,
+    and redrawing is orders of magnitude cheaper than aborting a long book.
+
+    Returns the trimmed float32 audio, or ``None`` when every draw failed.
+    """
+    attempts = 1 + max(0, int(LOCAL_SILENCE_RETRIES))
+    reason = "no audio"
+    for attempt in range(attempts):
+        sr, aud = safe_synth_func(chunk, disable_norm=is_english)
+        if aud is not None and getattr(aud, 'size', 0) > 0:
+            resampled = resample_audio(aud, sr, target_sr)
+            trimmed = gentle_trim_and_fade(resampled, target_sr)
+            if trimmed is not None:
+                return trimmed
+            reason = "silence"
+        if attempt + 1 < attempts:
+            logger.warning(
+                "[LOCAL RETRY] %s fragment %r came back %s — redrawing (%d/%d)",
+                lang_tag, chunk[:60], reason, attempt + 2, attempts,
+            )
+            _free_gpu_memory()
+    logger.warning(
+        "[LOCAL SILENT] %s fragment %r produced %s after %d attempts",
+        lang_tag, chunk[:60], reason, attempts,
+    )
+    return None
+
+
+def edge_fallback_for_fragment(chunk, lang, target_sr):
+    """Speak one stubborn fragment with Edge TTS (best effort, needs network)."""
+    if not EDGE_FALLBACK_FOR_SILENCE:
+        return None
+    voice = _EDGE_VOICE_FOR_LANG.get(lang)
+    if not voice:
+        return None
+    try:
+        audio = get_edge_audio(chunk, voice, target_sr)
+    except Exception as e:
+        logger.warning("[LOCAL SILENT] Edge fallback failed for %r: %s", chunk[:60], e)
+        return None
+    if audio is None or getattr(audio, 'size', 0) == 0:
+        return None
+    logger.warning(
+        "[LOCAL SILENT] %r was voiced by Edge TTS (%s) because the local model could not",
+        chunk[:60], voice,
+    )
+    return squeeze_internal_silence(audio, target_sr)
+
+
+def local_fallback_for_edge_fragment(unit, safe_synth_func, target_sr):
+    """Speak a fragment the cloud refused with the local model.
+
+    A single throttled sentence must never abort an hour-long book: the GPU is
+    idle whenever the run is cloud-only, so this keeps the run alive (one
+    fragment may then sound like the local voice instead of the cloud one).
+    """
+    if not EDGE_LOCAL_FALLBACK or safe_synth_func is None:
+        return None
+    lang_tag = "EN-LOCAL" if unit.lang == 'en' else ("HE-LOCAL" if unit.lang == 'he' else "RU-LOCAL")
+    char_limit = 145 if unit.lang == 'en' else 110
+    parts: list[np.ndarray] = []
+    for chunk in (smart_split(unit.text, max_chars=char_limit) or [unit.text]):
+        if not re.search(r'[a-zA-Zа-яА-ЯёЁ0-9\u0590-\u05FF]', chunk):
+            continue
+        trimmed = voice_fragment(safe_synth_func, chunk, unit.lang == 'en', lang_tag, target_sr)
+        if trimmed is None:
+            return None
+        parts.append(squeeze_internal_silence(trimmed, target_sr))
+    if not parts:
+        return None
+    return np.concatenate(parts) if len(parts) > 1 else parts[0]
+
+
 # ════════════════════════════════════════════════════════════════════
 #  Public pipeline
 # ════════════════════════════════════════════════════════════════════
@@ -760,6 +1062,7 @@ def process_multilingual_text(text, safe_synth_func,
         n_workers = max(1, min(EDGE_MAX_WORKERS, TTS_WORKERS, len(edge_tasks)))
         logger.info(f"[ROUTER] {len(edge_tasks)} Edge tasks (workers={n_workers})")
         errors: list[str] = []
+        failed: list[tuple[_Unit, str]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as executor:
             future_map = {
                 executor.submit(get_edge_audio, unit.text, voice, target_sr): unit
@@ -770,15 +1073,43 @@ def process_multilingual_text(text, safe_synth_func,
                 try:
                     edge_results[unit.index] = future.result()
                 except Exception as e:
-                    errors.append(f"{unit.lang} '{unit.text[:40]}…': {e}")
                     logger.error(f"Edge task failed (unit {unit.index}): {e}")
-        if errors:
+                    failed.append((unit, str(e)))
+        # One stubborn fragment must not throw away the whole file: voice it
+        # locally (the model is idle during a cloud run) and only abort when
+        # even that fails.
+        if failed:
+            logger.warning("[EDGE FALLBACK] %d fragment(s) failed in the cloud — retrying locally", len(failed))
+            for unit, err in failed:
+                audio = local_fallback_for_edge_fragment(unit, safe_synth_func, target_sr)
+                if audio is not None and getattr(audio, "size", 0) > 0:
+                    edge_results[unit.index] = audio
+                    logger.warning("[EDGE FALLBACK] %r voiced by the local model", unit.text[:50])
+                else:
+                    snippet = f"{unit.lang} '{unit.text[:120]}'"
+                    LAST_SKIPPED_FRAGMENTS.append(snippet)
+                    logger.error(
+                        "[CLOUD SKIPPED] %s — no audio from any voice or engine, continuing",
+                        snippet,
+                    )
+                    errors.append(f"{unit.lang} '{unit.text[:40]}…': {err}")
+        # Only abort when nothing at all could be voiced: one stubborn cloud
+        # sentence must never throw away an entire chapter/file (the local
+        # path already skips with a report for the same reason).
+        if errors and not edge_results and not local_tasks:
             raise RuntimeError(
                 "Cloud speech synthesis failed — no audio was written. "
                 + "; ".join(errors[:3])
             )
 
     # Phase 3: sequential local TTS
+    #
+    # A fragment the engine cannot voice must not destroy the whole book: it is
+    # retried, then spoken by Edge TTS, and only as a last resort skipped and
+    # reported (tts_tab writes a JSON report and shows the count).  A whole
+    # streak of unvoiceable fragments, however, means the engine itself is
+    # broken — then we stop instead of producing a book full of holes.
+    consecutive_silent = 0
     for unit in local_tasks:
         is_english = unit.lang == 'en'
         lang_tag = "EN-LOCAL" if is_english else ("HE-LOCAL" if unit.lang == 'he' else "RU-LOCAL")
@@ -790,20 +1121,30 @@ def process_multilingual_text(text, safe_synth_func,
             if not re.search(r'[a-zA-Zа-яА-ЯёЁ0-9\u0590-\u05FF]', chunk):
                 continue
             t0 = time.time()
-            sr, aud = safe_synth_func(chunk, disable_norm=is_english)
+            trimmed = voice_fragment(safe_synth_func, chunk, is_english, lang_tag, target_sr)
             elapsed = time.time() - t0
             if elapsed > 5.0:
                 logger.warning(f"[LOCAL SLOW] {elapsed:.1f}s for: {chunk[:80]}...")
-            if aud is None or getattr(aud, 'size', 0) == 0:
-                raise RuntimeError(
-                    f"Local TTS returned no audio for {lang_tag}: {chunk[:60]!r}"
-                )
-            resampled = resample_audio(aud, sr, target_sr)
-            trimmed = gentle_trim_and_fade(resampled, target_sr)
             if trimmed is None:
-                raise RuntimeError(
-                    f"Local TTS returned silent audio for {lang_tag}: {chunk[:60]!r}"
+                trimmed = edge_fallback_for_fragment(chunk, unit.lang, target_sr)
+            if trimmed is None:
+                snippet = f"{lang_tag}: {chunk[:120]}"
+                LAST_SKIPPED_FRAGMENTS.append(snippet)
+                consecutive_silent += 1
+                logger.error(
+                    "[LOCAL SKIPPED] %s — no audio from any engine, continuing without it",
+                    snippet,
                 )
+                if consecutive_silent >= MAX_CONSECUTIVE_SILENT:
+                    raise RuntimeError(
+                        "The TTS engine stopped producing audio for "
+                        f"{consecutive_silent} fragments in a row. This usually means the CUDA "
+                        "context died (the PC slept, a driver reset) or the model is broken. "
+                        "Nothing more was synthesized: press 🔄 Restart in the sidebar and run "
+                        "TTS again."
+                    )
+                continue
+            consecutive_silent = 0
             # F5-TTS breathes on its own at commas/full stops.  Without this
             # the configured pause profile only governed the joins, so the
             # model's internal air stayed in the narration (~0.5 s every few
@@ -814,7 +1155,18 @@ def process_multilingual_text(text, safe_synth_func,
                 local_parts.append(create_silence(PAUSE_INTRA_MS / 1000.0, target_sr))
             local_parts.append(trimmed)
         if not local_parts:
-            raise RuntimeError(f"Local TTS produced no chunks for {lang_tag}")
+            # The whole unit could not be voiced.  Reported above; the book
+            # continues unless the engine is dead (streak guard).
+            if consecutive_silent >= MAX_CONSECUTIVE_SILENT:
+                raise RuntimeError(
+                    "The TTS engine stopped producing audio for "
+                    f"{consecutive_silent} fragments in a row. This usually means the CUDA "
+                    "context died (the PC slept, a driver reset) or the model is broken. "
+                    "Nothing more was synthesized: press 🔄 Restart in the sidebar and run "
+                    "TTS again."
+                )
+            logger.error("[LOCAL SKIPPED] whole %s unit was not voiced: %r", lang_tag, unit.text[:80])
+            continue
         local_results[unit.index] = (
             np.concatenate(local_parts) if len(local_parts) > 1 else local_parts[0]
         )
@@ -828,7 +1180,10 @@ def process_multilingual_text(text, safe_synth_func,
         if seg is None:
             seg = local_results.get(unit.index)
         if seg is None or getattr(seg, 'size', 0) == 0:
-            raise RuntimeError(f"Missing audio for segment {unit.index}: {unit.text[:50]!r}")
+            # Already reported by the fragment loop; never invent silence here.
+            logger.error("[LOCAL SKIPPED] missing audio for segment %s: %r",
+                         unit.index, unit.text[:50])
+            continue
         gap = _gap_between(previous, unit)
         if previous is not None and DICTIONARY_MODE and previous.lang != unit.lang:
             gap = max(gap, _learning_gap(unit, previous.lang))
@@ -858,7 +1213,8 @@ __all__ = [
     "GENERATION_PRESETS", "DEFAULT_GENERATION_PRESET",
     "generation_settings", "apply_generation_settings", "explicit_break_ms",
     "gentle_trim_and_fade", "crossfade_join", "process_multilingual_text",
-    "squeeze_internal_silence",
+    "squeeze_internal_silence", "voice_fragment", "edge_fallback_for_fragment",
+    "merge_short_tail", "skipped_fragments", "reset_skipped_fragments",
     "get_edge_audio", "clear_segment_cache", "auto_split_mixed_languages",
     "smart_split", "create_silence", "normalize_audio", "resample_audio",
 ]

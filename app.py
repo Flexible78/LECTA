@@ -121,59 +121,117 @@ sys.excepthook = global_exception_handler
 # ==============================================================================
 # ЧТЕНИЕ ИЗ БУФЕРА ОБМЕНА WINDOWS
 # ==============================================================================
+def _win_clipboard_read() -> tuple:
+    """Читает буфер обмена напрямую через Win32 API (без PowerShell).
+
+    Возвращает (files, text):
+      files — пути файлов/архивов, скопированных в Проводнике (Ctrl+C, CF_HDROP);
+      text  — текст из буфера (CF_UNICODETEXT), например путь из «Копировать как путь».
+    Строки приходят в UTF-16, поэтому кириллица в путях не портится.
+    """
+    import time
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    shell32.DragQueryFileW.argtypes = [
+        wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+    shell32.DragQueryFileW.restype = wintypes.UINT
+
+    CF_HDROP, CF_UNICODETEXT = 15, 13
+    files, text = [], ""
+
+    # Проводник может на мгновение держать буфер открытым — пара коротких попыток
+    opened = False
+    for _ in range(6):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        return files, text
+    try:
+        if user32.IsClipboardFormatAvailable(CF_HDROP):
+            hdrop = user32.GetClipboardData(CF_HDROP)
+            if hdrop:
+                count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                for i in range(count):
+                    length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                    if not length:
+                        continue
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    if shell32.DragQueryFileW(hdrop, i, buf, length + 1):
+                        files.append(buf.value)
+        if not files and user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            handle = user32.GetClipboardData(CF_UNICODETEXT)
+            if handle:
+                ptr = kernel32.GlobalLock(handle)
+                if ptr:
+                    try:
+                        text = ctypes.wstring_at(ptr)
+                    finally:
+                        kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+    return files, text
+
+
+def _paths_from_text(text: str) -> list:
+    """Существующие пути из текста буфера (по одному пути на строку, кавычки снимаются)."""
+    result = []
+    for line in (text or "").splitlines():
+        p = line.strip().strip('"').strip("'")
+        if p and os.path.exists(p):
+            result.append(p)
+    return result
+
+
 def read_clipboard_path() -> str:
     """Извлекает пути к файлам из буфера обмена Windows.
-    Поддерживает: копирование файлов в Проводнике (CF_HDROP) и копирование текстовых путей."""
-    CREATE_NO_WINDOW = 0x08000000
-    
-    # Способ 1: PowerShell Get-Clipboard -Format FileDropList (для файлов из Проводника)
-    try:
-        process = subprocess.Popen(
-            ["powershell", "-NoProfile", "-command",
-             "Get-Clipboard -Format FileDropList | Select-Object -ExpandProperty FullName"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=CREATE_NO_WINDOW)
-        out, err = process.communicate(timeout=5)
-        if out.strip():
-            paths = [p.strip() for p in out.strip().split('\n') if p.strip()]
+
+    1) Файлы/архивы, скопированные в Проводнике (Ctrl+C) — CF_HDROP;
+    2) Текстовые пути («Копировать как путь», строки с путями) — CF_UNICODETEXT;
+    3) tkinter — запасной вариант, если Win32 API недоступен.
+    Возвращает пути через перевод строки или пустую строку.
+    """
+    if os.name == "nt":
+        try:
+            files, text = _win_clipboard_read()
+            if files:
+                return "\n".join(files)
+            paths = _paths_from_text(text)
             if paths:
                 return "\n".join(paths)
-    except Exception:
-        pass
-    
-    # Способ 2: PowerShell Get-Clipboard -Format Text (для текстовых путей)
-    try:
-        process = subprocess.Popen(
-            ["powershell", "-NoProfile", "-command",
-             "Get-Clipboard -Format Text"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=CREATE_NO_WINDOW)
-        out, err = process.communicate(timeout=5)
-        if out.strip():
-            valid_paths = []
-            for line in out.strip().split('\n'):
-                p = line.strip().strip('"').strip("'")
-                if p and os.path.exists(p):
-                    valid_paths.append(p)
-            if valid_paths:
-                return "\n".join(valid_paths)
-    except Exception:
-        pass
-    
-    # Способ 3: tkinter (запасной вариант)
+        except Exception as e:
+            logger.debug(f"Win32 clipboard read failed: {e}")
+
+    # Запасной вариант: tkinter (только текстовые пути)
     try:
         root = tk.Tk(); root.withdraw()
-        clip_text = root.clipboard_get()
-        root.destroy()
-        if clip_text:
-            valid_paths = []
-            for line in clip_text.strip().split('\n'):
-                p = line.strip().strip('"').strip("'")
-                if p and os.path.exists(p):
-                    valid_paths.append(p)
-            if valid_paths:
-                return "\n".join(valid_paths)
+        try:
+            clip_text = root.clipboard_get()
+        finally:
+            root.destroy()
+        paths = _paths_from_text(clip_text)
+        if paths:
+            return "\n".join(paths)
     except Exception:
         pass
-    
+
     return ""
 
 def read_clipboard_text() -> str:
@@ -318,11 +376,20 @@ def queue_add_clipboard(paths_list):
     """📋 Add from clipboard: ADD paths to the queue (does not replace old ones)."""
     raw = read_clipboard_path()
     if not raw:
-        gr.Warning("No file paths found in clipboard!")
-        return gr.update(), paths_list, None
-    new_list, added = _dedup_append(paths_list, raw.split('\n'))
+        gr.Warning(
+            "No files found in clipboard! Copy files in Explorer (Ctrl+C) "
+            "or copy a file path as text, then click 📋 Paste file paths again.",
+            duration=5,
+        )
+        return gr.update(), gr.update(), paths_list, None
+    paths = [p for p in raw.split('\n') if p and os.path.isfile(p)]
+    if not paths:
+        gr.Warning("Clipboard has no files (folders are not supported) — copy files in Explorer with Ctrl+C.", duration=5)
+        return gr.update(), gr.update(), paths_list, None
+    new_list, added = _dedup_append(paths_list, paths)
     if added:
-        gr.Info(f"➕ Added {added} file(s) to the queue", duration=3)
+        names = ", ".join(Path(p).name for p in added[:5]) + ("…" if len(added) > 5 else "")
+        gr.Info(f"➕ Added {len(added)} file(s) to the queue: {names}", duration=4)
     else:
         gr.Info("ℹ️ All clipboard files are already in the queue", duration=3)
     return _queue_counter_html(len(new_list)), _queue_df_update(new_list), new_list, None
@@ -405,15 +472,29 @@ def process_file_wrapper(queue_paths, drop_files, remove_ru, bg_mode=False, auto
         statuses[i - 1] = f"⏳ converting [{i}/{len(file_paths)}]"
         yield gr.update(), gr.update(), gr.update(), f"📦 [{i}/{len(file_paths)}] Converting: {fname}", gr.update(), df_update(), _queue_counter_html(len(file_paths)), gr.update()
         gr.Info(f"[{i}/{len(file_paths)}] Loading: {fname}...", duration=2)
-        ab_name, error_msg = parse_and_save_document(fp, remove_ru)
+        collected = []
+        ab_name, error_msg = parse_and_save_document(
+            fp, remove_ru, collect=collected, source_path=fp)
         if error_msg:
             errors.append(f"{fname}: {error_msg}")
             failed_paths.append(fp)
             statuses[i - 1] = f"❌ {str(error_msg)[:60]}"
         else:
-            processed.append(ab_name)
-            processed_idx.append(i - 1)
-            statuses[i - 1] = "✅ converted"
+            # ZIP-архив может создать несколько проектов сразу — берём все
+            names = collected or ([ab_name] if ab_name else [])
+            processed.extend(names)
+            processed_idx.extend([i - 1] * len(names))
+            statuses[i - 1] = (
+                f"✅ converted → {len(names)} projects" if len(names) > 1
+                else "✅ converted"
+            )
+            if len(names) > 1:
+                gr.Info(
+                    f"🗜 {fname}: {len(names)} projects created: "
+                    + ", ".join(names[:5])
+                    + ("…" if len(names) > 5 else ""),
+                    duration=4,
+                )
     if errors:
         for err in errors:
             gr.Warning(err)
@@ -691,19 +772,10 @@ BUILD_STAMP = _build_stamp()
 with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew") as App:
     gr.HTML(global_shortcuts, visible=False)
     gr.Markdown(
-        "<div id='lecta-header' style='text-align:center; margin:0; padding:0; line-height:1.25;'>"
-        "<h1 style='margin:0; color:#e8f4f4; font-size:20px; line-height:1.2;'>LECTA"
-        "<span style='color:#8fb0b3; font-size:12px; font-weight:400; margin-left:8px;'>Text-to-Speech for Russian, English and Hebrew</span>"
-        "</h1>"
-        "<p style='margin:1px 0 0 0; color:#6f9295; font-size:11px; line-height:1.3;'>"
-        "KATAV writes, LECTA reads. &nbsp;|&nbsp; "
-        "<a href='https://github.com/Flexible78/KATAV' target='_blank' rel='noopener' style='color:#4cc9c1;'>KATAV on GitHub</a>"
-        "&nbsp;|&nbsp;"
-        "<a href='" + config_module.LECTA_REPO_URL + "' target='_blank' rel='noopener' style='color:#4cc9c1;'>LECTA on GitHub</a>"
-        "&nbsp;|&nbsp;"
-        "Built on <a href='https://gitverse.ru/diger/fb2tts' target='_blank' rel='noopener' style='color:#6f9295;'>fb2tts</a> by diger"
-        + ("&nbsp;|&nbsp;<span id='lecta-build' title='Running build — restart the app to pick up a newer one'>build " + BUILD_STAMP + "</span>" if BUILD_STAMP else "") +
-        "</p>"
+        "<div id='lecta-header'>"
+        "<h1>LECTA <span>Text-to-Speech · русский / English / עברית</span></h1>"
+        "<p>Add your text → choose a voice → generate an audiobook</p>"
+        + (f"<span id='lecta-build'>build {BUILD_STAMP}</span>" if BUILD_STAMP else "") +
         "</div>",
         elem_id="lecta-header"
     )
@@ -721,19 +793,17 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
     with gr.Sidebar(open=True):
         with gr.Accordion("🎙 Voice & language", open=True):
             tts_sel = gr.Dropdown(
-                value='', allow_custom_value=True, label='Select TTS model',
+                value='', allow_custom_value=True, label='Voice model',
                 choices=tts_models_list, interactive=True,
                 elem_id='tts_model_sel',
-                info="ESpeech-TTS = best Russian/English quality · Silero = ~10× faster · "
-                     "Vosk = draft only · Edge flags (below) = instant cloud voice",
+                info="ESpeech-TTS = best quality · Silero = ~10× faster · Vosk = draft only",
             )
             tts_status = gr.Textbox(show_label=False, visible=True, lines=1)
             acc_sel = gr.Dropdown(
-                value='', allow_custom_value=True, label='Stress placement',
+                value='', allow_custom_value=True, label='Russian stress marks',
                 choices=accent_models_list, interactive=True,
                 elem_id='acc_model_sel',
-                info="Places Russian stress marks so 'замо́к' and 'за́мок' are read correctly. "
-                     "RuAccent = best quality, Silero stress = lighter (CPU friendly)",
+                info="RuAccent = best · Silero stress = lighter on CPU",
             )
             acc_status = gr.Textbox(show_label=False, visible=True, lines=1)
             with gr.Row():
@@ -741,65 +811,55 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
             preview_audio = gr.Audio(label="Voice preview", type="filepath", interactive=False, autoplay=True, visible=False)
             preview_status = gr.Markdown("")
 
-        with gr.Accordion("🌍 Language routing", open=False):
+        with gr.Accordion("🌍 Language routing", open=True):
             fast_ru_cb = gr.Checkbox(
-                label="⚡ Russian via cloud (Edge TTS)",
+                label="⚡ Russian via cloud",
                 value=router.USE_EDGE_FOR_RUSSIAN,
-                info="Voice Dmitry. ~1–2 s per sentence and no GPU load, but needs internet "
-                     "and sends the text to Microsoft",
+                info="Fast, needs internet; text goes to Microsoft",
             )
             fast_eng_cb = gr.Checkbox(
                 label="⚡ English via cloud",
                 value=router.USE_EDGE_FOR_ENGLISH,
-                info="Voice Christopher. Much faster than a local English model",
+                info="Fast cloud voice instead of local model",
             )
             fast_heb_cb = gr.Checkbox(
                 label="⚡ Hebrew via cloud",
                 value=router.USE_EDGE_FOR_HEBREW,
-                info="Required for Hebrew — the local models do not support it",
+                info="Required for Hebrew",
             )
             dict_mode_cb = gr.Checkbox(
-                label="📚 Dictionary mode (long pauses)",
+                label="📚 Dictionary mode",
                 value=router.DICTIONARY_MODE,
-                info="Adds a long breath (0.9–1.5 s) between languages — for vocabulary lists, "
-                     "not for books",
+                info="Longer pauses between languages (for word lists)",
             )
 
-        with gr.Accordion("✂️ Pauses", open=True):
-            gr.Markdown(
-                "Gaps between fragments **and** the engine's own pauses at commas. "
-                "<span class='lecta-tip' data-tip='Паузы применяются и к обычной, и к фоновой озвучке. "
-                "Профиль задаёт все значения сразу; ползунки ниже его переопределяют.'>i</span>"
-            )
+        with gr.Accordion("✂️ Pauses", open=False):
             gen_preset_sel = gr.Radio(
                 choices=[("compact", "compact"), ("natural", "natural"), ("learning", "learning")],
                 value=getattr(saved, "generation_preset", "compact"),
                 label="Pause profile",
-                info="compact: phrase 0.25 s · sentence 0.28 s · paragraph 0.45 s | "
-                     "natural: 0.40 / 0.38 / 0.60 s | learning: 0.70 / 0.65 / 0.95 s",
+                info="compact = tight · natural = narration · learning = language study",
             )
             internal_slider = gr.Slider(
                 0.1, 1.2, value=router.PAUSE_INTERNAL_MS / 1000.0, step=0.01,
                 label="Max pause inside a phrase (s)",
-                info="The model breathes at every comma. 0.15–0.25 s = tight narration, "
-                     "0.5 s = story-telling. Anything longer is cut automatically",
+                info="Longer engine pauses are trimmed to this value",
             )
             with gr.Row():
                 overlap_slider = gr.Slider(
                     0.0, 0.5, value=router.PAUSE_LANGUAGE_MS / 1000.0, step=0.01,
-                    label="Language-switch gap (s)",
-                    info="Pause between RU / EN / HE fragments; speech is never cross-faded",
+                    label="Language switch (s)",
+                    info="Gap between RU / EN / HE fragments",
                 )
                 pad_slider = gr.Slider(
                     0.0, 0.12, value=router.EDGE_TRIM_MS / 1000.0, step=0.005,
-                    label="Edge trim pad (s)",
-                    info="Silence kept around each fragment. 0.03 s protects quiet consonants; "
-                         "0 clips them",
+                    label="Edge pad (s)",
+                    info="Silence kept at fragment edges",
                 )
                 fade_slider = gr.Slider(
                     0.0, 0.05, value=router.MICRO_FADE_MS / 1000.0, step=0.002,
                     label="Anti-click fade (s)",
-                    info="Micro fade at cut points only — never over speech",
+                    info="Tiny fade at cut points",
                 )
 
         with gr.Accordion("🖥 Performance & GPU", open=False):
@@ -807,17 +867,14 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
                 choices=["auto", "cpu"],
                 value="auto",
                 label="Compute device",
-                info="auto = GPU (fast, needs ~6 GB VRAM) · cpu = RAM (10–50× slower, "
-                     "but the GPU stays free)",
+                info="auto = GPU (fast) · cpu = RAM (slower, keeps GPU free)",
                 interactive=True
             )
             with gr.Row():
-                eco_btn = gr.Button("♻ ECO (quiet / cool)", size="sm", elem_id="eco_btn",
+                eco_btn = gr.Button("♻ ECO mode", size="sm", elem_id="eco_btn",
                     variant="secondary")
             gr.Markdown(
-                "ECO = 2 workers, 15 s cooldown, thermal limit 78 °C "
-                "<span class='lecta-tip' data-tip='Включите на ноутбуке, если корпус греется: "
-                "нагрев падает, озвучка идёт медленнее.'>i</span>"
+                "ECO = quieter / cooler (2 workers, 15 s cooldown, 78 °C limit)"
             )
             gpu_temp_display = gr.HTML(value="<div style='padding:8px 12px; border-radius:9px; background:var(--lecta-surface-2); border:1px solid var(--lecta-border); text-align:center;'><span style='color:var(--lecta-text-dim); font-size:13px;'>GPU: checking...</span></div>", elem_id="gpu_temp_display")
 
@@ -846,7 +903,7 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
         js_exit = "function(){ document.body.innerHTML = '<h1 style=\"color:#f8fafc; text-align:center; margin-top:20%; font-family:sans-serif;\">Server stopped 🛑<br><br>You can close this tab.</h1>'; setTimeout(() => { window.open('', '_self', ''); window.close(); }, 500); }"
 
     with gr.Tabs() as project_tabs:
-        with gr.Tab("📁 Project Manager", id="fb2tts") as fb2tts_tab:
+        with gr.Tab("📁 Library", id="fb2tts") as fb2tts_tab:
             gr.HTML(workflow_steps_html(1), elem_id="lecta-steps")
             with gr.Row(visible=False): remove_ru_cb = gr.Checkbox(label="Remove Russian text", value=False)
             
@@ -863,7 +920,7 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
                 with gr.Column(scale=1):
                     with gr.Group(elem_classes="block-card"):
                         with gr.Row(elem_classes=["uniform-row"]):
-                            paste_file_btn = gr.Button("📋 Add from clipboard", variant="primary", elem_classes=["fixed-height-btn"], scale=1)
+                            paste_file_btn = gr.Button("📋 Paste file paths", variant="secondary", elem_classes=["fixed-height-btn"], scale=1)
                         file_queue_state = gr.State([])      # список полных путей в очереди
                         selected_queue_row = gr.State(None)  # выбранная строка таблицы
                         queue_counter = gr.HTML(value=_queue_counter_html(0))
@@ -881,35 +938,39 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
                         with gr.Row():
                             queue_remove_btn = gr.Button("➖ Remove selected", variant="secondary")
                             clear_queue_btn = gr.Button("🗑 Clear queue", variant="secondary")
-                        upload_text_file = gr.File(label="➕ Drag files here to ADD to the queue: PDF, DOCX, EPUB, RTF, HTML, FB2, ZIP... (add several times)", file_count="multiple", height=100)
-                        bg_mode_cb = gr.Checkbox(
-                            label="⚡ Background mode (parse + TTS + 3-file package, close GUI OK)",
-                            value=False,
-                            interactive=True,
+                        upload_text_file = gr.File(
+                            label="Drop files here (PDF, DOCX, EPUB, FB2, ZIP…)",
+                            file_count="multiple", height=80,
                         )
-                        auto_open_upload_cb = gr.Checkbox(
-                            label="📂 Auto-open folder when done (MP3 package in Explorer)",
-                            value=True,
-                            interactive=True,
-                        )
-                        try:
-                            _saved_cfg = AppConfig.load_user_settings()
-                            _sound_done_default = bool(getattr(_saved_cfg, "sound_done", True))
-                        except Exception:
-                            _sound_done_default = True
-                        sound_done_upload_cb = gr.Checkbox(
-                            label="🔊 Sound signal when done",
-                            value=_sound_done_default,
-                            interactive=True,
-                        )
-                        process_file_btn = gr.Button("⬇️ Upload file(s)", variant="primary")
+                        with gr.Accordion("⚙️ Upload options", open=False):
+                            bg_mode_cb = gr.Checkbox(
+                                label="⚡ Background mode (parse + TTS, GUI can be closed)",
+                                value=False,
+                                interactive=True,
+                            )
+                            auto_open_upload_cb = gr.Checkbox(
+                                label="📂 Open output folder when done",
+                                value=True,
+                                interactive=True,
+                            )
+                            try:
+                                _saved_cfg = AppConfig.load_user_settings()
+                                _sound_done_default = bool(getattr(_saved_cfg, "sound_done", True))
+                            except Exception:
+                                _sound_done_default = True
+                            sound_done_upload_cb = gr.Checkbox(
+                                label="🔊 Sound signal when done",
+                                value=_sound_done_default,
+                                interactive=True,
+                            )
+                        process_file_btn = gr.Button("⬇️ Add to library", variant="primary")
                 
                 with gr.Column(scale=1):
                     with gr.Group(elem_classes="block-card"):
                         with gr.Row(elem_classes=["uniform-row"]):
-                            paste_url_btn = gr.Button("📋 From clipboard", variant="primary", elem_classes=["fixed-height-btn"], scale=1)
-                            url_input = gr.Textbox(label="🌐 Or article URL", lines=1, scale=4)
-                        url_btn = gr.Button("⬇️ Download article", variant="primary")
+                            paste_url_btn = gr.Button("📋 Paste URL", variant="secondary", elem_classes=["fixed-height-btn"], scale=1)
+                            url_input = gr.Textbox(label="🌐 Article URL or text", lines=1, scale=4)
+                        url_btn = gr.Button("⬇️ Add article", variant="primary")
             
             with gr.Row():
                 upload_progress_html = gr.HTML(value="", visible=True)
@@ -925,7 +986,7 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
                 vocab_tab(ab_path, file_content_box)
                 tts_tab(ab_path, tts_state)
 
-        with gr.Tab("📝 Create FB2 / Editor"):
+        with gr.Tab("✏️ Editor"):
             gr.Markdown("### ✨ Create a new project or edit an existing one")
             
             with gr.Row():
@@ -994,7 +1055,7 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
                             placeholder="The operation result will appear here..."
                         )
 
-        with gr.Tab(label="🎙️ Demo TTS"):
+        with gr.Tab(label="🎙️ Demo"):
             with gr.Group(visible=False) as f5_gr:
                 with gr.Row(): 
                     ref_audio = gr.Audio(label='Your voice sample', elem_classes="small-audio")
@@ -1012,7 +1073,7 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
                 accent_button = gr.Button("Add stress marks", interactive=False, elem_classes=["fixed-height-btn"])
                 tts_button = gr.Button("Convert to speech (Ctrl+Enter)", interactive=False, elem_id="demo_tts_btn", elem_classes=["fixed-height-btn"])
 
-        with gr.Tab("🛠️ System & Cleanup") as system_tab:
+        with gr.Tab("🛠️ Tools") as system_tab:
             with gr.Row():
                 with gr.Column(scale=1):
                     clean_tmp_btn = gr.Button("🧹 Clean tmp folder", variant="primary")
@@ -1093,7 +1154,11 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
         router.PAUSE_INTERNAL_MS = ms
         AppConfig.save_user_settings({'pause_internal_ms': ms})
 
-    def set_generation_preset(name):
+    def set_generation_preset(evt=None):
+        # Radio.select passes gr.SelectData; tolerate a plain value / API call.
+        name = evt if isinstance(evt, str) else getattr(evt, "value", None)
+        if not name:
+            return
         settings = router.apply_generation_settings(preset=name)
         AppConfig.save_user_settings(settings)
         gr.Info(f"Pause profile: {name}")
@@ -1152,7 +1217,9 @@ with gr.Blocks(title="LECTA — Text-to-Speech for Russian, English and Hebrew")
     pad_slider.release(set_trim_pad, inputs=pad_slider, outputs=[])
     fade_slider.release(set_trim_fade, inputs=fade_slider, outputs=[])
     internal_slider.release(set_pause_internal, inputs=internal_slider, outputs=[])
-    gen_preset_sel.change(set_generation_preset, inputs=gen_preset_sel, outputs=[])
+    # .select fires only on a real user click and passes gr.SelectData.value;
+    # .change/.input can fire on initial load with an empty payload (Gradio 6.3).
+    gen_preset_sel.select(set_generation_preset, outputs=[])
 
     eco_btn.click(fn=eco_preset, outputs=tts_status)
     gpu_temp_timer.tick(fn=read_gpu_temp_display, outputs=gpu_temp_display)
